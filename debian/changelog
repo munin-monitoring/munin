@@ -1,9 +1,11 @@
-munin (2.0.78-3) UNRELEASED; urgency=medium
+munin (2.0.79-1) unstable; urgency=medium
 
-  * Start 2.0.78-3 development. d/changelog entries will be written on
-    release using the git commit messages.
+  [ Holger Levsen ]
+  * New upstream version.
+    - drop 0001-haproxy_ng-Fix-some-graphs-which-sometimes-do-not-re.patch as
+      it has been merged upstream.
 
- -- David Prévot <taffit@debian.org>  Fri, 09 Oct 2026 18:03:16 +0200
+ -- Holger Levsen <holger@debian.org>  Sun, 29 Nov 2026 12:26:08 +0100
 
 munin (2.0.78-2) unstable; urgency=medium
 
