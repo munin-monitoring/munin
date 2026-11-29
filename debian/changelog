@@ -1,3 +1,10 @@
+munin (2.0.79-2) UNRELEASED; urgency=medium
+
+  * Start 2.0.79-2 development. d/changelog entries will be written on
+    release using the git commit messages.
+
+ -- Holger Levsen <holger@debian.org>  Sun, 29 Nov 2026 12:30:45 +0100
+
 munin (2.0.79-1) unstable; urgency=medium
 
   [ Holger Levsen ]
