@@ -95,8 +95,9 @@ For example:
 
 =item Cache::Cache
 
-The plugin uses shared memory to cache the statistics gathered from
-MySQL. This ensures minimal impact on the MySQL server.
+The plugin uses Cache::FileCache to cache the statistics gathered from
+MySQL in the plugin state directory ($MUNIN_PLUGSTATE/mysql_cache).
+This ensures minimal impact on the MySQL server.
 
 =item DBD::mysql
 
@@ -184,7 +185,7 @@ my $has_dbi;
 my $has_math_bigint;
 
 BEGIN {
-    eval { require Cache::SharedMemoryCache; };
+    eval { require Cache::FileCache; };
     $has_cache = $EVAL_ERROR ? 0 : 1;
     eval { require DBI; DBI->import(); };
     $has_dbi = $EVAL_ERROR ? 0 : 1;
@@ -215,13 +216,14 @@ my %config = (
 my %cache_options = (
     'namespace'          => $config{cache_namespace},
     'default_expires_in' => 60,
+    'cache_root'         => ($ENV{MUNIN_PLUGSTATE} || '/tmp') . '/mysql_cache',
 );
 
-my $shared_memory_cache ;
+my $cache;
 if ($has_cache)
 {
-  $shared_memory_cache = Cache::SharedMemoryCache->new(\%cache_options)
-    or die("Couldn't instantiate SharedMemoryCache");
+  $cache = Cache::FileCache->new(\%cache_options)
+    or die("Couldn't instantiate FileCache");
 }
 
 #---------------------------------------------------------------------
@@ -1850,8 +1852,8 @@ sub db_connect {
 
 
 sub update_data {
-    $data = $shared_memory_cache->get('data');
-    my $graphs_stored = $shared_memory_cache->get('graphs');
+    $data = $cache->get('data');
+    my $graphs_stored = $cache->get('graphs');
     %graphs = %{thaw($graphs_stored)} if $graphs_stored;
     return if $data;
 
@@ -1889,8 +1891,8 @@ sub update_data {
 
     delete $graphs{handler_temp} if not defined $data->{Handler_tmp_write};
 
-    $shared_memory_cache->set('data', $data);
-    $shared_memory_cache->set('graphs', nfreeze(\%graphs));
+    $cache->set('data', $data);
+    $cache->set('graphs', nfreeze(\%graphs));
 }
 
 
