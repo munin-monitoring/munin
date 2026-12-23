@@ -275,7 +275,9 @@ sub _create_workers {
     @hosts = shuffle(@hosts);
     @hosts = sort { $a->{update_priority} <=> $b->{update_priority} } @hosts;
 
-    my $limit_hosts = get_param('limit_hosts', $dbh);
+    # The --host arguments are a hash, which the param table does not store.
+    # Read them from the config singleton, as UpdateWorker does for --service.
+    my $limit_hosts = $config->{limit_hosts};
     if (defined $limit_hosts && %{$limit_hosts}) {
         @hosts = grep { $limit_hosts->{$_->{name}} } @hosts
     }
