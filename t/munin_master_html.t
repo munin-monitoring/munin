@@ -13,6 +13,7 @@
 # - Node views
 # - Service views
 # - Comparison views
+# - "Groups on this level" select
 # - JSON/XML output format
 # - Graph extension from cookies/query params
 # - Helper functions: url_to_path, url_absolutize
@@ -273,6 +274,52 @@ subtest 'comparison view' => sub {
 		like($output, qr/HTTP\/1\.[01] 200/, "returns 200 for comparison");
 	} else {
 		pass('No groups in test DB');
+	}
+};
+
+# ============================================================================
+# TESTS: "Groups on this level" select
+# ============================================================================
+
+# Returns the link targets of the peers <select> of a page
+sub get_peer_links {
+	my ($output) = @_;
+	my ($select) = $output =~ m!<select class="peers"(.*?)</select>!s;
+	return [] unless defined $select;
+	my @links = $select =~ m!value="([^"]+)"!g;
+	return \@links;
+}
+
+sub expected_peer_links {
+	my ($page, @names) = @_;
+	my @links;
+	for my $name (@names) {
+		push @links, "../$name/$page";
+	}
+	return \@links;
+}
+
+subtest 'groups on this level' => sub {
+	# Add two groups below "aesir". The other groups of the sample data are top level groups.
+	my ($aesir_id) = $dbh->selectrow_array("SELECT id FROM grp WHERE p_id = 0 AND name = 'aesir'");
+	my $grp_id = 100;
+	for my $name (qw(alfheim vanaheim)) {
+		$grp_id++;
+		$dbh->do("INSERT INTO grp (id, p_id, name, path) VALUES (?, ?, ?, ?)", undef, $grp_id, $aesir_id, $name, "aesir;$name");
+		$dbh->do("INSERT INTO url (path, grp_id) VALUES (?, ?)", undef, "aesir/$name", $grp_id);
+	}
+
+	my @top_level = qw(acme.com aesir asynjur localhost svartalfar);
+	my @nested = qw(alfheim vanaheim);
+
+	for my $page ("", "comparison-day.html", "comparison-week.html", "comparison-month.html", "comparison-year.html") {
+		my $output = capture_request(path => "/aesir/$page");
+		is_deeply(get_peer_links($output), expected_peer_links($page, @top_level),
+			"/aesir/$page links to the top level groups");
+
+		$output = capture_request(path => "/aesir/alfheim/$page");
+		is_deeply(get_peer_links($output), expected_peer_links($page, @nested),
+			"/aesir/alfheim/$page links to the groups below aesir");
 	}
 };
 
