@@ -529,6 +529,14 @@ sub parse_config {
 }
 
 
+sub set {
+    my ($self, $config) = @_;
+
+    # Note: config overrides self.
+    %$self = (%$self, %$config);
+}
+
+
 1;
 
 
@@ -560,6 +568,13 @@ Set a value in the config, where $longkey is the full ;:. separated value.
 
 Populates the fields of $config from the configuration file referred to by
 filehandle $io.
+
+=item B<set>
+
+  $config->set(\%attrs);
+
+Sets the keys and values in $config to those in %attrs. munin-update uses it
+to let the command line arguments override the configuration file.
 
 =back
 
