@@ -368,17 +368,20 @@ sub handle_request
 		# Check for top level groups
 		if (defined $_p_id) {
 			$sth_peer = $sth_grp;
-			$sth_peer->execute($grp_id);
+			$sth_peer->execute($_p_id);
 		} else {
 			$sth_peer = $sth_grp_root;
 			$sth_peer->execute();
 		}
 
+		# Comparison views link to the same comparison of the peers
+		my $peer_page = $comparison ? "comparison-$comparison.html" : '';
+
 		# Construct list of peers
 		my $peers = [];
 		while (my (undef, $_name, $_url) = $sth_peer->fetchrow_array) {
 			$_url =~ s!/$!!;
-			push @$peers, { NAME => $_name, LINK => '../' . basename($_url) . '/' };
+			push @$peers, { NAME => $_name, LINK => '../' . basename($_url) . '/' . $peer_page };
 		}
 
 		$template_params{PEERS} = $peers;
