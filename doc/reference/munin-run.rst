@@ -68,7 +68,7 @@ FILES
 
 :ref:`/etc/munin/plugin-conf.d/* <pluginconfdir>`
 
-:ref:`/var/run/munin/munin-node.pid <rundir>`
+:ref:`/var/log/munin/munin-node.pid <logdir>`
 
 :ref:`/var/log/munin/munin-node.log <logdir>`
 

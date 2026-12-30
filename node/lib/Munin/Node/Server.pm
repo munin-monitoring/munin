@@ -5,7 +5,7 @@ use base qw(Net::Server::Fork);
 use strict;
 use warnings;
 
-use English qw(-no_match_vars);
+use English qw($EFFECTIVE_USER_ID $EVAL_ERROR $PROGRAM_NAME);
 
 use Munin::Node::Config;
 use Munin::Common::Daemon;
@@ -13,6 +13,7 @@ use Munin::Common::Defaults;
 use Munin::Common::Timeout;
 use Munin::Common::TLSServer;
 use Munin::Node::Logger;
+use Munin::Node::SafePath qw(assert_safe_path open_safe_log);
 use Munin::Node::Session;
 use Munin::Node::Utils;
 
@@ -160,6 +161,38 @@ sub default_values {
     return {
         port => 4949,
     };
+}
+
+
+# Validate root-opened paths before Net::Server follows them.
+sub post_configure {
+    my $self = shift;
+    my $prop = $self->{'server'};
+
+    if (defined $prop->{'pid_file'} && length $prop->{'pid_file'}) {
+        assert_safe_path($prop->{'pid_file'}, $EFFECTIVE_USER_ID, 1);
+    }
+
+    return $self->SUPER::post_configure();
+}
+
+
+sub initialize_logging {
+    my $self = shift;
+    my $prop = $self->{'server'};
+
+    # Let Net::Server handle STDERR, Sys::Syslog and custom log functions.
+    return $self->SUPER::initialize_logging()
+        if !defined $prop->{'log_file'}
+        || $prop->{'log_file'} eq ''
+        || defined $prop->{'log_function'}
+        || $prop->{'log_file'} =~ m{\A[a-zA-Z]\w*(?:::[a-zA-Z]\w*)*\z};
+
+    # Net::Server dups STDERR from this glob (including Munin::Node::Logger).
+    *Net::Server::_SERVER_LOG = open_safe_log($prop->{'log_file'}, $EFFECTIVE_USER_ID);
+    push @{ $prop->{'chown_files'} }, $prop->{'log_file'};
+
+    return;
 }
 
 

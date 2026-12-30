@@ -43,3 +43,7 @@ logdir
 ======
 
 Contains the log files for each munin program.
+
+This directory is owned by root so that the root-run ``munin-node`` cannot
+follow a symlink planted by the ``munin`` user.  Master/CGI log files are
+pre-created with their writing user's ownership and must keep it on rotation.

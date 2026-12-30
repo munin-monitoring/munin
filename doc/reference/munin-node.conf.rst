@@ -162,7 +162,7 @@ A pretty normal configuration file:
 
   log_level 4
   log_file  /var/log/munin/munin-node.log
-  pid_file  /var/run/munin-node.pid
+  pid_file  /var/log/munin/munin-node.pid
 
   ignore_file \.bak$
   ignore_file ^README$
