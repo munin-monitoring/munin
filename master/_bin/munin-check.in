@@ -42,6 +42,7 @@ fi
 # Note the quotes around `$TEMP': they are essential!
 eval set -- "$TEMP"
 
+PLEASE_FIXME="false"
 while :; do
     case "$1" in
 	-h|--help) usage ; exit 0; shift ;;
@@ -58,10 +59,9 @@ function fix_owner() {
     fix_owner=$1; shift
 
     if [[ $(id -u) -eq 0 ]]; then
-	# -R is wrong, in case we're not recursing, and if we are
-	# recursing then fix_owner will be called again.  OK, that's
-	# slower, but still more correct.
-	chown $fix_owner $fix_object;
+	# -h avoids following a symlink substituted after the check,
+	# and -- protects against owner/object names starting with '-'.
+	chown -h -- "$fix_owner" "$fix_object";
     else
 	echo "Fixing the permissions needs superuser rights. You should run \"munin-check -f\" as root."
 	exit 0;
@@ -75,15 +75,21 @@ function owner_ok() {
     object=$1; shift || exit 1
     correctowner=$1; shift || exit 1
 
-    owner=$(ls -ld $object | awk '{print $3}')
+    # Never inspect, chown or recurse through symlinks planted by munin.
+    if [[ -L "$object" ]]; then
+	echo "# $object : Symlink, skipping"
+	return 0
+    fi
+
+    owner=$(stat --format %U -- "$object")
     if [[ "$owner" != "$correctowner" ]]; then
 	echo "# $object : Wrong owner ($owner != $correctowner)";
 	if [[ "$PLEASE_FIXME" == "true" ]]; then
-	    fix_owner $object $correctowner
+	    fix_owner "$object" "$correctowner"
 	fi
     fi
 
-    if [[ -d $object ]]; then
+    if [[ -d "$object" ]]; then
 	if [[ -n "$norec" ]]; then
 	    # The $norec variable cuts off recursion
 	    return 0
@@ -93,10 +99,11 @@ function owner_ok() {
 	    "lost+found") return 0;;
 	esac
 
-	# ... and then dive into it
-	for subobject in $object/*; do
-		owner_ok $subobject $correctowner
-	done
+	# ... and then dive into it.  find -P never follows symlinks, even if
+	# one is substituted for $object after the -L check above.
+	while IFS= read -r -d '' subobject; do
+		owner_ok "$subobject" "$correctowner"
+	done < <(find -P -- "$object" -mindepth 1 -maxdepth 1 -print0)
     fi
 }
 
@@ -105,15 +112,20 @@ function perm_ok(){
     object=$1; shift || exit 1
     correctperm=$1; shift || exit 1
 
-    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' $object)
+    if [[ -L "$object" ]]; then
+	echo "# $object : Symlink, skipping"
+	return 0
+    fi
+
+    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' "$object")
     if [[ $perm -ne $correctperm ]]; then
 	echo "# $object : Wrong permissions ($perm != $correctperm)";
 	if [[ "$PLEASE_FIXME" == "true" ]]; then
-	    chmod $correctperm $object
+	    chmod -h -- "$correctperm" "$object"
 	fi
     fi
 
-    if [[ -d $object ]]; then
+    if [[ -d "$object" ]]; then
 	# check the owner of the dir ...
 
 	if [[ -n "$norec" ]]; then
@@ -125,44 +137,46 @@ function perm_ok(){
 	    "lost+found") return 0;;
 	esac
 
-	# ... and then dive into it
-	for subobject in $object/*; do
-	    perm_ok $subobject $correctperm
-	done
+	# ... and then dive into it.  find -P never follows symlinks, even if
+	# one is substituted for $object after the -L check above.
+	while IFS= read -r -d '' subobject; do
+	    perm_ok "$subobject" "$correctperm"
+	done < <(find -P -- "$object" -mindepth 1 -maxdepth 1 -print0)
     fi
 }
 
 ####
 # main
 
+norec=
 echo "check @@HTMLDIR@@"
-owner_ok @@HTMLDIR@@ @@USER@@
+owner_ok "@@HTMLDIR@@" "@@USER@@"
 
-for dir in @@DBDIR@@/*; do
+for dir in "@@DBDIR@@"/*; do
     # Do not check the plugin-state directory
     case $dir in
 	*/plugin-state)
 	    continue;;
     esac
     echo "check $dir"
-    owner_ok $dir @@USER@@
+    owner_ok "$dir" "@@USER@@"
 done
 
 echo "check miscellaneous"
-norec=yes owner_ok @@LOGDIR@@ root
+norec=yes owner_ok "@@LOGDIR@@" root
 
-norec=yes owner_ok @@DBDIR@@ @@USER@@
-norec=yes perm_ok @@DBDIR@@ 755
+norec=yes owner_ok "@@DBDIR@@" "@@USER@@"
+norec=yes perm_ok "@@DBDIR@@" 755
 
-for dir in @@DBDIR@@/datafile @@DBDIR@@/limits @@DBDIR@@/*.stats; do
-    norec=yes owner_ok $dir @@USER@@
-    norec=yes perm_ok $dir 644
+for dir in "@@DBDIR@@"/datafile "@@DBDIR@@"/limits "@@DBDIR@@"/*.stats; do
+    norec=yes owner_ok "$dir" "@@USER@@"
+    norec=yes perm_ok "$dir" 644
 done
 
-norec=yes owner_ok @@PLUGSTATE@@ @@PLUGINUSER@@
-norec=yes perm_ok @@PLUGSTATE@@ 775
+norec=yes owner_ok "@@PLUGSTATE@@" "@@PLUGINUSER@@"
+norec=yes perm_ok "@@PLUGSTATE@@" 775
 
-norec=yes perm_ok @@CONFDIR@@/plugin-conf.d 755
+norec=yes perm_ok "@@CONFDIR@@/plugin-conf.d" 755
 
 echo "Check done.  Please note that this script only checks most things,"
 echo "not all things."
