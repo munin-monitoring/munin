@@ -30,8 +30,11 @@ name like mysql_<GRAPH> to this script.
 
 If you need to run against multiple MySQL instances on the same host,
 create your symlinks with names like mysql<N>_<GRAPH> where N is any
-non-negative integer. You must also set the env.cachenamespace variable
-to a unique value for each group of symlinks.
+non-negative integer.
+
+(The legacy env.cachenamespace setting is no longer needed: the shared
+memory cache it named was removed for security reasons.  It is still
+accepted and ignored.)
 
 To get a list of symlinks that can be created, run:
 
@@ -50,17 +53,14 @@ Non-default example:
     env.mysqlconnection DBI:mysql:information_schema;host=127.0.0.1;port=3306
     env.mysqluser munin
     env.mysqlpassword geheim
-    env.cachenamespace munin_mysql_pri
   [mysql2_*]
     env.mysqlconnection DBI:mysql:information_schema;host=127.0.0.1;port=13306
     env.mysqluser munin
     env.mysqlpassword ryuWyawEv
-    env.cachenamespace munin_mysql_alt
   [mysql10_*]
     user munin
     env.mysqluser munin
     env.mysqlconnection DBI:mysql:information_schema;mysql_read_default_file=/etc/munin/.my-10.cnf
-    env.cachenamespace munin_mysql_10
     # here the [client] section of /etc/munin/.my-10.cnf is read. socket= can
     # be specified here.
 
@@ -188,7 +188,6 @@ my %config = (
     'dsn'        => $ENV{'mysqlconnection'} || 'DBI:mysql:information_schema',
     'user'       => $ENV{'mysqluser'}       || 'root',
     'password'   => $ENV{'mysqlpassword'}   || '',
-    'cache_namespace' => $ENV{'cachenamespace'} || 'munin_mysql',
 );
 
 
