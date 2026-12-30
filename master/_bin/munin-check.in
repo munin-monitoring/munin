@@ -117,7 +117,11 @@ function perm_ok(){
 	return 0
     fi
 
-    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' "$object")
+    # "--" before "$object": a crafted filename such as
+    # "-e;system(...);#.stats" in the (munin-writable) DBDIR would
+    # otherwise be parsed by perl as another -e switch -> code
+    # execution as root, without any -f.
+    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' -- "$object")
     if [[ $perm -ne $correctperm ]]; then
 	echo "# $object : Wrong permissions ($perm != $correctperm)";
 	if [[ "$PLEASE_FIXME" == "true" ]]; then
@@ -162,13 +166,45 @@ for dir in "@@DBDIR@@"/*; do
     owner_ok "$dir" "@@USER@@"
 done
 
-echo "check miscellaneous"
+echo "check @@LOGDIR@@"
+# The log directory is root-owned (so root's munin-node cannot follow a
+# symlink planted by the munin user) and mode 755.
 norec=yes owner_ok "@@LOGDIR@@" root
+norec=yes perm_ok "@@LOGDIR@@" 755
+
+# The log files are pre-created by "make install" with their writers'
+# ownership: munin-node.log by root, the master's logs by @@USER@@ and
+# the CGI logs by @@CGIUSER@@.  Only report/fix what exists here.
+if [[ -e "@@LOGDIR@@/munin-node.log" ]]; then
+    norec=yes owner_ok "@@LOGDIR@@/munin-node.log" root
+    norec=yes perm_ok "@@LOGDIR@@/munin-node.log" 640
+fi
+
+for logfile in "@@LOGDIR@@/munin-update.log" "@@LOGDIR@@/munin-limits.log" \
+              "@@LOGDIR@@/munin-html.log"    "@@LOGDIR@@/munin-graph.log"; do
+    if [[ ! -e "$logfile" ]]; then
+        continue
+    fi
+    norec=yes owner_ok "$logfile" "@@USER@@"
+    norec=yes perm_ok "$logfile" 640
+done
+
+for logfile in "@@LOGDIR@@/munin-cgi-graph.log" "@@LOGDIR@@/munin-cgi-html.log"; do
+    if [[ ! -e "$logfile" ]]; then
+        continue
+    fi
+    norec=yes owner_ok "$logfile" "@@CGIUSER@@"
+    norec=yes perm_ok "$logfile" 660
+done
+
+echo "check miscellaneous"
 
 norec=yes owner_ok "@@DBDIR@@" "@@USER@@"
 norec=yes perm_ok "@@DBDIR@@" 755
 
 for dir in "@@DBDIR@@"/datafile "@@DBDIR@@"/limits "@@DBDIR@@"/*.stats; do
+    # Skip unmatched glob and dangling symlinks instead of trying to stat them.
+    [[ -e "$dir" && ! -L "$dir" ]] || continue
     norec=yes owner_ok "$dir" "@@USER@@"
     norec=yes perm_ok "$dir" 644
 done
