@@ -118,7 +118,12 @@ install-pre: $(MAKEFILES)
 	$(call PRECREATE_LOG,munin-graph.log,$(USER):$(GROUP),0640)
 	$(call PRECREATE_LOG,munin-html.log,$(USER):$(GROUP),0640)
 	$(call PRECREATE_LOG,munin-limits.log,$(USER):$(GROUP),0640)
-	$(call PRECREATE_LOG,munin-cgi-graph.log,$(CGIUSER):$(GROUP),0640)
+	# CGI logs: the CGI processes run as CGIUSER, but may also run as
+	# $(USER) (e.g. spawn-fcgi -u munin, see doc/example/webserver), so
+	# make them group-writable and let both append.  munin-cgi-html.log
+	# is needed too: munin-cgi-html logs via html_startup's logger_open.
+	$(call PRECREATE_LOG,munin-cgi-graph.log,$(CGIUSER):$(GROUP),0660)
+	$(call PRECREATE_LOG,munin-cgi-html.log,$(CGIUSER):$(GROUP),0660)
 	$(call PRECREATE_LOG,munin-node.log,root:root,0640)
 
 install-master-prime: $(INFILES_MASTER) install-pre install-master
