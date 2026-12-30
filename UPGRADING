@@ -48,6 +48,15 @@ upgrading an existing installation, take note of:
    "munin-check --fix-permissions" no longer chowns it back to
    "munin".
 
+Contact command quoting (2.0 security update)
+---------------------------------------------
+
+munin-limits now passes values expanded from ${var:...} in a contact's
+"command" as shell positional parameters instead of embedding them in
+the shell script.  Double-quote the placeholders in contact commands
+(as in etc/munin.conf.sample); inside single quotes the shell will not
+expand them.
+
 From Munin 1.4
 -------------------------
 
