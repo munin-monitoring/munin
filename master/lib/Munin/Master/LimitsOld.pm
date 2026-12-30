@@ -782,6 +782,13 @@ sub message_expand {
             push @res, $1;
             $text = $2;
         }
+        elsif ($text =~ /^([^\$]*)\$(.*)$/) {
+            # A bare '$' that is not followed by '{'.  Emit it literally and
+            # continue after it; without this the loop below never advances
+            # and message_expand() spins forever.
+            push @res, $1, '$';
+            $text = $2;
+        }
 
         my @a = extract_bracketed($text, '{}');
         if(!defined $a[0]) {
