@@ -1,0 +1,88 @@
+From ef65223f899c2c4d7ebe5a04c131542d56cb334d Mon Sep 17 00:00:00 2001
+From: Steve SCHNEPP <steve.schnepp@pwkf.org>
+Date: Wed, 30 Dec 2026 11:31:31 +0000
+Subject: [PATCH 2/7] Pre-create munin-cgi-html.log and group-write the CGI
+ logs in install-pre
+
+Follow-up to 5c4162d6a.  With LOGDIR now root-owned 0755, the CGI log
+files must exist before first use, since Log::Log4perl croaks when it
+cannot open them:
+
+- munin-cgi-html.log was missing from the pre-created set, but
+  munin-cgi-html logs through html_startup's logger_open(), so
+  html_strategy=cgi would fail every request on a fresh install.  It
+  also regresses the documented spawn-fcgi -u munin setup, where munin
+  could previously create the file itself.
+- munin-cgi-graph.log was 0640 owned by CGIUSER only, so a CGI running
+  as $(USER) (the same documented setup) could not append to it.
+
+Both CGI logs are now pre-created 0660 CGIUSER:GROUP, so either the
+CGIUSER or a member of the munin group can append.
+
+Also document the upgrade consequences in UPGRADING: the root-owned
+log directory, the pid_file move to /var/log/munin (stale conffiles
+fail closed with "Unsafe path"), and munin-check now expecting root
+as the log directory owner.
+---
+ Makefile  |  7 ++++++-
+ UPGRADING | 26 ++++++++++++++++++++++++++
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index fd58988c..f219207b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -118,7 +118,12 @@ install-pre: $(MAKEFILES)
+ 	$(call PRECREATE_LOG,munin-graph.log,$(USER):$(GROUP),0640)
+ 	$(call PRECREATE_LOG,munin-html.log,$(USER):$(GROUP),0640)
+ 	$(call PRECREATE_LOG,munin-limits.log,$(USER):$(GROUP),0640)
+-	$(call PRECREATE_LOG,munin-cgi-graph.log,$(CGIUSER):$(GROUP),0640)
++	# CGI logs: the CGI processes run as CGIUSER, but may also run as
++	# $(USER) (e.g. spawn-fcgi -u munin, see doc/example/webserver), so
++	# make them group-writable and let both append.  munin-cgi-html.log
++	# is needed too: munin-cgi-html logs via html_startup's logger_open.
++	$(call PRECREATE_LOG,munin-cgi-graph.log,$(CGIUSER):$(GROUP),0660)
++	$(call PRECREATE_LOG,munin-cgi-html.log,$(CGIUSER):$(GROUP),0660)
+ 	$(call PRECREATE_LOG,munin-node.log,root:root,0640)
+ 
+ install-master-prime: $(INFILES_MASTER) install-pre install-master
+diff --git a/UPGRADING b/UPGRADING
+index 39817a66..a1b6c9d6 100644
+--- a/UPGRADING
++++ b/UPGRADING
+@@ -22,6 +22,32 @@ If you install from a packaged (DEB, RPM, ...) version, please make
+ sure you read the specific INSTALL file VERY carefully, as there might 
+ be some particularities.
+ 
++Log directory ownership and munin-node.pid (2.0 security update)
++----------------------------------------------------------------
++
++A security fix stops the root-running munin-node from following
++symlinks planted by the unprivileged "munin" user (CWE-59).  When
++upgrading an existing installation, take note of:
++
++ * /var/log/munin is now owned by root (mode 755), and "make install"
++   pre-creates the log files inside it with their writers' ownership:
++   munin-node.log by root, the master's logs (munin-update.log, ...)
++   by "munin", and the CGI logs (munin-cgi-graph.log,
++   munin-cgi-html.log) by CGIUSER with mode 0660.  Log rotation must
++   preserve these owners.
++
++ * pid_file moved from /var/run/munin/munin-node.pid to
++   /var/log/munin/munin-node.pid.  An existing munin-node.conf that
++   still points at the old location makes munin-node REFUSE TO START
++   (fail closed) with an "Unsafe path: ..." error, because
++   /var/run/munin is owned by "munin".  Edit pid_file (and the
++   systemd PIDFile= line, if any) and remove the stale pid file.
++   Packaged installs are migrated by the postinst.
++
++ * munin-check now expects the log directory to be owned by root, so
++   "munin-check --fix-permissions" no longer chowns it back to
++   "munin".
++
+ From Munin 1.4
+ -------------------------
+ 
+-- 
+2.47.3
+

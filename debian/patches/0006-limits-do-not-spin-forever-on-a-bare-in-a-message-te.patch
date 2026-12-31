@@ -1,0 +1,73 @@
+From c91525bcf9ca0511bcc6ff48e9705a770fd3431c Mon Sep 17 00:00:00 2001
+From: Steve SCHNEPP <steve.schnepp@pwkf.org>
+Date: Wed, 30 Dec 2026 19:18:48 +0000
+Subject: [PATCH 6/7] limits: do not spin forever on a bare '$' in a message
+ template
+
+message_expand()'s driver regex only advances over '$' when it is
+followed by '{'.  A template containing a bare '$' (e.g. "cost is 5$
+per unit ${var:host}") made the while loop never consume text, so
+munin-limits hung at 100% CPU on the first alert it tried to notify -
+a template typo took the whole notification path down.
+
+Emit the bare '$' literally and continue after it instead; verified
+for mid-string, trailing, leading and '$1'-style cases, plus a
+regression test.
+
+Thanks-to: Sam Wallace (@thecasual) for reporting the munin-limits
+  contact command injection; without his report we would not have
+  looked at this code at all.
+---
+ master/lib/Munin/Master/LimitsOld.pm |  7 +++++++
+ master/t/munin_master_limitsold.t    | 13 ++++++++++++-
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/master/lib/Munin/Master/LimitsOld.pm b/master/lib/Munin/Master/LimitsOld.pm
+index 2f9ca4fa..4500dca2 100644
+--- a/master/lib/Munin/Master/LimitsOld.pm
++++ b/master/lib/Munin/Master/LimitsOld.pm
+@@ -782,6 +782,13 @@ sub message_expand {
+             push @res, $1;
+             $text = $2;
+         }
++        elsif ($text =~ /^([^\$]*)\$(.*)$/) {
++            # A bare '$' that is not followed by '{'.  Emit it literally and
++            # continue after it; without this the loop below never advances
++            # and message_expand() spins forever.
++            push @res, $1, '$';
++            $text = $2;
++        }
+ 
+         my @a = extract_bracketed($text, '{}');
+         if(!defined $a[0]) {
+diff --git a/master/t/munin_master_limitsold.t b/master/t/munin_master_limitsold.t
+index 090096c6..af3a26cb 100644
+--- a/master/t/munin_master_limitsold.t
++++ b/master/t/munin_master_limitsold.t
+@@ -2,7 +2,7 @@
+ use warnings;
+ use strict;
+ 
+-use Test::More tests => 7;
++use Test::More tests => 8;
+ 
+ use_ok('Munin::Master::LimitsOld');
+ 
+@@ -32,3 +32,14 @@ is_deeply( Munin::Master::LimitsOld::validate_severities($severities_dup),
+ 
+ is_deeply( Munin::Master::LimitsOld::validate_severities([]),
+     [], "validate always-send (with empty list)" );
++
++# A bare '$' (not followed by '{') in a template must be emitted literally
++# and must not make message_expand() loop forever.
++my $bare_dollar_hash = { host => 'h1' };
++is(
++    Munin::Master::LimitsOld::message_expand(
++        $bare_dollar_hash, 'cost is 5$ per unit ${var:host}', ''
++    ),
++    'cost is 5$ per unit h1',
++    'bare dollar in template is literal and terminates'
++);
+-- 
+2.47.3
+

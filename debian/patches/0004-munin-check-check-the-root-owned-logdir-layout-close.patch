@@ -1,0 +1,115 @@
+From 3dc7fcfff873ab470845eddf8ccb96465a5fe2e3 Mon Sep 17 00:00:00 2001
+From: Steve SCHNEPP <steve.schnepp@pwkf.org>
+Date: Wed, 30 Dec 2026 16:56:03 +0000
+Subject: [PATCH 4/7] munin-check: check the root-owned logdir layout; close
+ perl option injection
+
+Two follow-ups on the logdir security rule (87f140192) and the
+munin-check hardening backport (a33604801):
+
+- The log checks now enforce the full layout created by install-pre:
+  LOGDIR root-owned 0755, munin-node.log root 0640, the master's logs
+  @@USER@@ 0640 and the CGI logs @@CGIUSER@@ 0660.  Each file is only
+  checked when it exists; -f repairs owner and mode.  @@CGIUSER@@ is
+  now substituted by the build/% rule.
+
+- perm_ok() invoked perl as  perl -e '...' "$object"  with no --  terminator.
+  The main-level @@DBDIR@@/*.stats glob feeds that call and DBDIR is
+  writable by the munin user, so a file named e.g.
+  -e;system("...");#.stats  was parsed by perl as a second -e switch:
+  arbitrary code execution as root on a plain munin-check run, without
+  -f.  Demonstrated with a live injection test before the fix; with
+  -- the same filename is inert.  Unmatched @@DBDIR@@/*.stats globs
+  are skipped rather than reported as a wrong owner.
+
+Verified: bash -n on the substituted script; functional run over a
+synthetic tree: planted symlink reported and never traversed (victim
+files keep their owner), crafted filenames inert, new logdir checks
+report the wrong owner/mode as expected; test suite green except the
+pre-existing container-only munin_node_os.t #24 failure.
+
+Reported-by: Florian Mifsud <contact@florianmifsud.fr>
+---
+ Makefile                   |  1 +
+ master/_bin/munin-check.in | 40 ++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index f219207b..c81faf95 100644
+--- a/Makefile
++++ b/Makefile
+@@ -290,6 +290,7 @@ build/%: %.in
+ 		-e 's|@@USER@@|$(USER)|g' \
+ 		-e 's|@@GROUP@@|$(GROUP)|g' \
+ 		-e 's|@@PLUGINUSER@@|$(PLUGINUSER)|g' \
++		-e 's|@@CGIUSER@@|$(CGIUSER)|g' \
+ 		-e 's|@@GOODSH@@|$(GOODSH)|g' \
+ 		-e 's|@@BASH@@|$(BASH)|g' \
+ 		-e 's|@@HASSETR@@|$(HASSETR)|g' \
+diff --git a/master/_bin/munin-check.in b/master/_bin/munin-check.in
+index 825cb203..bd5114e8 100644
+--- a/master/_bin/munin-check.in
++++ b/master/_bin/munin-check.in
+@@ -117,7 +117,11 @@ function perm_ok(){
+ 	return 0
+     fi
+ 
+-    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' "$object")
++    # "--" before "$object": a crafted filename such as
++    # "-e;system(...);#.stats" in the (munin-writable) DBDIR would
++    # otherwise be parsed by perl as another -e switch -> code
++    # execution as root, without any -f.
++    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' -- "$object")
+     if [[ $perm -ne $correctperm ]]; then
+ 	echo "# $object : Wrong permissions ($perm != $correctperm)";
+ 	if [[ "$PLEASE_FIXME" == "true" ]]; then
+@@ -162,13 +166,45 @@ for dir in "@@DBDIR@@"/*; do
+     owner_ok "$dir" "@@USER@@"
+ done
+ 
+-echo "check miscellaneous"
++echo "check @@LOGDIR@@"
++# The log directory is root-owned (so root's munin-node cannot follow a
++# symlink planted by the munin user) and mode 755.
+ norec=yes owner_ok "@@LOGDIR@@" root
++norec=yes perm_ok "@@LOGDIR@@" 755
++
++# The log files are pre-created by "make install" with their writers'
++# ownership: munin-node.log by root, the master's logs by @@USER@@ and
++# the CGI logs by @@CGIUSER@@.  Only report/fix what exists here.
++if [[ -e "@@LOGDIR@@/munin-node.log" ]]; then
++    norec=yes owner_ok "@@LOGDIR@@/munin-node.log" root
++    norec=yes perm_ok "@@LOGDIR@@/munin-node.log" 640
++fi
++
++for logfile in "@@LOGDIR@@/munin-update.log" "@@LOGDIR@@/munin-limits.log" \
++              "@@LOGDIR@@/munin-html.log"    "@@LOGDIR@@/munin-graph.log"; do
++    if [[ ! -e "$logfile" ]]; then
++        continue
++    fi
++    norec=yes owner_ok "$logfile" "@@USER@@"
++    norec=yes perm_ok "$logfile" 640
++done
++
++for logfile in "@@LOGDIR@@/munin-cgi-graph.log" "@@LOGDIR@@/munin-cgi-html.log"; do
++    if [[ ! -e "$logfile" ]]; then
++        continue
++    fi
++    norec=yes owner_ok "$logfile" "@@CGIUSER@@"
++    norec=yes perm_ok "$logfile" 660
++done
++
++echo "check miscellaneous"
+ 
+ norec=yes owner_ok "@@DBDIR@@" "@@USER@@"
+ norec=yes perm_ok "@@DBDIR@@" 755
+ 
+ for dir in "@@DBDIR@@"/datafile "@@DBDIR@@"/limits "@@DBDIR@@"/*.stats; do
++    # Skip unmatched glob and dangling symlinks instead of trying to stat them.
++    [[ -e "$dir" && ! -L "$dir" ]] || continue
+     norec=yes owner_ok "$dir" "@@USER@@"
+     norec=yes perm_ok "$dir" 644
+ done
+-- 
+2.47.3
+

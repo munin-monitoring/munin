@@ -1,0 +1,334 @@
+From 8330c3e18180ed91abe9e688bc58c673b765c053 Mon Sep 17 00:00:00 2001
+From: Steve SCHNEPP <steve.schnepp@pwkf.org>
+Date: Wed, 30 Dec 2026 17:34:23 +0100
+Subject: [PATCH 3/7] Backport fixes for munin-check symlink/quoting issues and
+ mysql_ cache RCE
+
+Three local privilege escalations to root reported against Munin 2.0.73-1
+in Debian 12 (two fixed in master / Debian security updates around 2018 but
+never backported to stable-2.0; the symlink-following flaw in munin-check -f
+was not fixed upstream either):
+
+1) master/_bin/munin-check.in (CVE-2018-20102 class):
+munin-check runs as root (with -f) over directory trees that the unprivileged
+munin user can write to (/var/lib/munin etc.).  The old script had unquoted
+expansions everywhere (fix_owner: chown $fix_owner $fix_object; owner_ok:
+ls -ld $object; recursion: for subobject in $object/*), and used stat/chown/
+chmod that follow symlinks.  Consequences:
+- "munin-check -f" follows a symlink planted by munin (e.g. in /var/lib/munin
+  pointing to /etc), recursively chowning/chmodding its target to munin.
+- Shell word splitting on crafted filenames in /var/lib/munin can inject
+  extra arguments (or worse) into the privileged commands run by munin-check
+  even without -f.
+
+Fix: backport the 2018 master quoting fixes and harden further:
+- quote every expansion and use `stat --format %U -- "$object"` instead of
+  parsing `ls -ld` output; pass `--` and `-h` (--no-dereference) to chown and
+  chmod so a symlink swapped in after the check is not followed;
+- skip symlinks entirely in owner_ok/perm_ok (both for fixing and for
+  recursion), so symlinked directories such as /var/lib/munin/evil -> /etc
+  are never traversed;
+- enumerate directory entries with `find -P -print0` so a symlink
+  swapped in for a directory after the -L check is never descended into,
+  and crafted filenames (spaces, globs, quotes, leading '-') cannot
+  inject arguments into the quoted, `--`-terminated external commands;
+- initialize PLEASE_FIXME and norec explicitly (as in master) so global state
+  does not leak between checks; preserve our earlier root ownership check for
+  LOGDIR.
+
+2) plugins/node.d/mysql_.in (CVE-2018-20103 class):
+Debian's plugin-conf.d runs mysql_ as root (to connect with env.mysqluser
+root).  Cache::SharedMemoryCache stored Storable blobs ('data' and nfreeze'd
+'graphs') in a SysV shared memory segment created with world-writable
+permissions for the configured namespace.  Cache::SharedMemoryCache->get()
+calls Storable::thaw() on that data, and the plugin also called thaw() on
+'graphs', so any local user could plant a crafted Storable object in shared
+memory and obtain arbitrary code execution as root on the next plugin run,
+with no administrator action required.
+
+Fix: remove the shared memory cache entirely (as requested: simple, no
+functional side effects beyond a performance hit, since the plugin queries
+MySQL on each invocation).  Drop Cache::SharedMemoryCache / Storable / thaw /
+nfreeze / $has_cache / %cache_options and the Cache::Cache dependency checks;
+update_data() always queries MySQL directly.  env.cachenamespace remains
+accepted and ignored for compatibility with existing plugin-conf.d configs.
+POD documents why the cache was removed.
+
+Verified: bash -n on the substituted munin-check and a fakeroot attack test
+confirming symlinks are skipped (no traversal of a simulated /etc), crafted
+filenames cause no command execution, and victim files keep their owner;
+perl -c on mysql_.in passes.
+
+Reported-by: Florian Mifsud <contact@florianmifsud.fr>
+Thanks-to: Florian Mifsud for the private report and reproductions on Debian 12.
+---
+ master/_bin/munin-check.in | 74 ++++++++++++++++++++++----------------
+ plugins/node.d/mysql_.in   | 45 +++--------------------
+ 2 files changed, 48 insertions(+), 71 deletions(-)
+
+diff --git a/master/_bin/munin-check.in b/master/_bin/munin-check.in
+index 1f658bb8..825cb203 100644
+--- a/master/_bin/munin-check.in
++++ b/master/_bin/munin-check.in
+@@ -42,6 +42,7 @@ fi
+ # Note the quotes around `$TEMP': they are essential!
+ eval set -- "$TEMP"
+ 
++PLEASE_FIXME="false"
+ while :; do
+     case "$1" in
+ 	-h|--help) usage ; exit 0; shift ;;
+@@ -58,10 +59,9 @@ function fix_owner() {
+     fix_owner=$1; shift
+ 
+     if [[ $(id -u) -eq 0 ]]; then
+-	# -R is wrong, in case we're not recursing, and if we are
+-	# recursing then fix_owner will be called again.  OK, that's
+-	# slower, but still more correct.
+-	chown $fix_owner $fix_object;
++	# -h avoids following a symlink substituted after the check,
++	# and -- protects against owner/object names starting with '-'.
++	chown -h -- "$fix_owner" "$fix_object";
+     else
+ 	echo "Fixing the permissions needs superuser rights. You should run \"munin-check -f\" as root."
+ 	exit 0;
+@@ -75,15 +75,21 @@ function owner_ok() {
+     object=$1; shift || exit 1
+     correctowner=$1; shift || exit 1
+ 
+-    owner=$(ls -ld $object | awk '{print $3}')
++    # Never inspect, chown or recurse through symlinks planted by munin.
++    if [[ -L "$object" ]]; then
++	echo "# $object : Symlink, skipping"
++	return 0
++    fi
++
++    owner=$(stat --format %U -- "$object")
+     if [[ "$owner" != "$correctowner" ]]; then
+ 	echo "# $object : Wrong owner ($owner != $correctowner)";
+ 	if [[ "$PLEASE_FIXME" == "true" ]]; then
+-	    fix_owner $object $correctowner
++	    fix_owner "$object" "$correctowner"
+ 	fi
+     fi
+ 
+-    if [[ -d $object ]]; then
++    if [[ -d "$object" ]]; then
+ 	if [[ -n "$norec" ]]; then
+ 	    # The $norec variable cuts off recursion
+ 	    return 0
+@@ -93,10 +99,11 @@ function owner_ok() {
+ 	    "lost+found") return 0;;
+ 	esac
+ 
+-	# ... and then dive into it
+-	for subobject in $object/*; do
+-		owner_ok $subobject $correctowner
+-	done
++	# ... and then dive into it.  find -P never follows symlinks, even if
++	# one is substituted for $object after the -L check above.
++	while IFS= read -r -d '' subobject; do
++		owner_ok "$subobject" "$correctowner"
++	done < <(find -P -- "$object" -mindepth 1 -maxdepth 1 -print0)
+     fi
+ }
+ 
+@@ -105,15 +112,20 @@ function perm_ok(){
+     object=$1; shift || exit 1
+     correctperm=$1; shift || exit 1
+ 
+-    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' $object)
++    if [[ -L "$object" ]]; then
++	echo "# $object : Symlink, skipping"
++	return 0
++    fi
++
++    perm=$(perl -e 'printf "%o\n", 07777 & (stat $ARGV[0])[2]' "$object")
+     if [[ $perm -ne $correctperm ]]; then
+ 	echo "# $object : Wrong permissions ($perm != $correctperm)";
+ 	if [[ "$PLEASE_FIXME" == "true" ]]; then
+-	    chmod $correctperm $object
++	    chmod -h -- "$correctperm" "$object"
+ 	fi
+     fi
+ 
+-    if [[ -d $object ]]; then
++    if [[ -d "$object" ]]; then
+ 	# check the owner of the dir ...
+ 
+ 	if [[ -n "$norec" ]]; then
+@@ -125,44 +137,46 @@ function perm_ok(){
+ 	    "lost+found") return 0;;
+ 	esac
+ 
+-	# ... and then dive into it
+-	for subobject in $object/*; do
+-	    perm_ok $subobject $correctperm
+-	done
++	# ... and then dive into it.  find -P never follows symlinks, even if
++	# one is substituted for $object after the -L check above.
++	while IFS= read -r -d '' subobject; do
++	    perm_ok "$subobject" "$correctperm"
++	done < <(find -P -- "$object" -mindepth 1 -maxdepth 1 -print0)
+     fi
+ }
+ 
+ ####
+ # main
+ 
++norec=
+ echo "check @@HTMLDIR@@"
+-owner_ok @@HTMLDIR@@ @@USER@@
++owner_ok "@@HTMLDIR@@" "@@USER@@"
+ 
+-for dir in @@DBDIR@@/*; do
++for dir in "@@DBDIR@@"/*; do
+     # Do not check the plugin-state directory
+     case $dir in
+ 	*/plugin-state)
+ 	    continue;;
+     esac
+     echo "check $dir"
+-    owner_ok $dir @@USER@@
++    owner_ok "$dir" "@@USER@@"
+ done
+ 
+ echo "check miscellaneous"
+-norec=yes owner_ok @@LOGDIR@@ root
++norec=yes owner_ok "@@LOGDIR@@" root
+ 
+-norec=yes owner_ok @@DBDIR@@ @@USER@@
+-norec=yes perm_ok @@DBDIR@@ 755
++norec=yes owner_ok "@@DBDIR@@" "@@USER@@"
++norec=yes perm_ok "@@DBDIR@@" 755
+ 
+-for dir in @@DBDIR@@/datafile @@DBDIR@@/limits @@DBDIR@@/*.stats; do
+-    norec=yes owner_ok $dir @@USER@@
+-    norec=yes perm_ok $dir 644
++for dir in "@@DBDIR@@"/datafile "@@DBDIR@@"/limits "@@DBDIR@@"/*.stats; do
++    norec=yes owner_ok "$dir" "@@USER@@"
++    norec=yes perm_ok "$dir" 644
+ done
+ 
+-norec=yes owner_ok @@PLUGSTATE@@ @@PLUGINUSER@@
+-norec=yes perm_ok @@PLUGSTATE@@ 775
++norec=yes owner_ok "@@PLUGSTATE@@" "@@PLUGINUSER@@"
++norec=yes perm_ok "@@PLUGSTATE@@" 775
+ 
+-norec=yes perm_ok @@CONFDIR@@/plugin-conf.d 755
++norec=yes perm_ok "@@CONFDIR@@/plugin-conf.d" 755
+ 
+ echo "Check done.  Please note that this script only checks most things,"
+ echo "not all things."
+diff --git a/plugins/node.d/mysql_.in b/plugins/node.d/mysql_.in
+index fc30def8..b91a931c 100644
+--- a/plugins/node.d/mysql_.in
++++ b/plugins/node.d/mysql_.in
+@@ -92,15 +92,14 @@ For example:
+ 
+ =over
+ 
+-=item Cache::Cache
+-
+-The plugin uses shared memory to cache the statistics gathered from
+-MySQL. This ensures minimal inpact on the MySQL server.
+-
+ =item DBD::mysql
+ 
+ =back
+ 
++The plugin no longer uses a shared memory cache (Cache::SharedMemoryCache
++stored Storable data in a world-writable SysV segment, which root deserialized).
++The env.cachenamespace setting is kept for compatibility and ignored.
++
+ =head1 INTERPRETATION
+ 
+ =head2 InnoDB
+@@ -164,17 +163,13 @@ use utf8;
+ 
+ use English qw( -no_match_vars );
+ use File::Basename;
+-use Storable qw(nfreeze thaw);
+ 
+ use Munin::Plugin;
+ 
+-my $has_cache;
+ my $has_dbi;
+ my $has_math_bigint;
+ 
+ BEGIN {
+-    eval { require Cache::SharedMemoryCache; };
+-    $has_cache = $EVAL_ERROR ? 0 : 1;
+     eval { require DBI; DBI->import(); };
+     $has_dbi = $EVAL_ERROR ? 0 : 1;
+     # Used to append "=> lib 'GMP'" here, but GMP caused segfault on some
+@@ -197,22 +192,6 @@ my %config = (
+ );
+ 
+ 
+-#---------------------------------------------------------------------
+-#  C A C H E
+-#---------------------------------------------------------------------
+-
+-my %cache_options = (
+-    'namespace'          => $config{cache_namespace},
+-    'default_expires_in' => 60,
+-);
+-
+-my $shared_memory_cache ;
+-if ($has_cache)
+-{
+-  $shared_memory_cache = Cache::SharedMemoryCache->new(\%cache_options)
+-    or die("Couldn't instantiate SharedMemoryCache");
+-}
+-
+ #---------------------------------------------------------------------
+ #  G R A P H   D E F I N I T I O N S
+ #---------------------------------------------------------------------
+@@ -904,9 +883,6 @@ sub main {
+     die "Unknown command: $command"
+ 	unless exists $command_map{$command};
+ 
+-    die "Missing dependency Cache::Cache"
+-	unless $has_cache || $command eq 'autoconf';
+-
+     die "Missing dependency DBI"
+         unless $has_dbi || $command eq 'autoconf';
+ 
+@@ -926,10 +902,6 @@ sub main {
+ 
+ # http://munin-monitoring.org/wiki/ConcisePlugins#autoconf
+ sub autoconf {
+-    unless ($has_cache) {
+-	print "no (Missing dependency Cache::Cache)\n";
+-	return 0;
+-    }
+     unless ($has_dbi) {
+ 	print "no (Missing dependency DBI)\n";
+ 	return 0;
+@@ -1095,13 +1067,6 @@ sub db_connect {
+ 
+ 
+ sub update_data {
+-    $data = $shared_memory_cache->get('data');
+-    my $graphs_stored = $shared_memory_cache->get('graphs');
+-    %graphs = %{thaw($graphs_stored)} if $graphs_stored;
+-    return if $data;
+-
+-    #warn "Need to update cache";
+-
+     $data = {};
+ 
+     my $dbh = db_connect();
+@@ -1120,8 +1085,6 @@ sub update_data {
+     update_master($dbh);
+     update_slave($dbh);
+ 
+-    $shared_memory_cache->set('data', $data);
+-    $shared_memory_cache->set('graphs', nfreeze(\%graphs));
+ }
+ 
+ 
+-- 
+2.47.3
+

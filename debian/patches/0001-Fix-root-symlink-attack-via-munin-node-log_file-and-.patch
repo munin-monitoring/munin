@@ -1,0 +1,601 @@
+From 2f7b6bf38cbfa339cf60647b8c95c3763ee694a3 Mon Sep 17 00:00:00 2001
+From: Steve SCHNEPP <steve.schnepp@pwkf.org>
+Date: Wed, 30 Dec 2026 11:42:41 +0100
+Subject: [PATCH 1/7] Fix root symlink attack via munin-node log_file and
+ pid_file
+
+Vulnerability (CWE-59 / CWE-732 / local privilege escalation):
+munin-node runs as root, while every other Munin process runs as the
+unprivileged "munin" user (and CGI as CGIUSER).  Makefile install-pre used to
+chown both LOGDIR (/var/log/munin) and STATEDIR (/var/run/munin) to $(USER),
+i.e. munin, while node/munin-node.conf.in pointed root's log_file and
+pid_file into those directories.  Net::Server 2.014 opens them by path as
+root with plain open(">>", log_file) (Net/Server.pm:221) and open(">",
+pid_file) (Net/Server/Daemonize.pm:70), following symlinks; it only checks
+the filename character set.  STDERR is dup'd from that log handle
+(Net/Server.pm:165), so Munin::Node::Logger output goes there as well, and
+SIG HUP re-execs the server (Net/Server.pm:885-919), reopening both paths
+without a service restart (logrotate "create" does the same).
+
+Any process running as "munin" could therefore replace
+/var/log/munin/munin-node.log (or munin-node.pid) with a symlink to an
+arbitrary root-owned file such as /root/.ssh/authorized_keys, /etc/passwd or
+a cron file, and have root append daemon-controlled data to it on the next
+start or HUP.
+
+Why the obvious fixes are insufficient:
+- chown/chmod only the .log file does not help: munin owns the parent
+  directory and can unlink/rename the file regardless of its own owner/mode.
+- chown /var/log/munin to root breaks the master, which runs as munin and
+  writes its logs there (Log::Log4perl ">>$logdir/$me.log").
+- a root-owned subdirectory inside a munin-writable /var/log/munin is also
+  unsafe: munin can rename that subdirectory (rename only needs write on the
+  parent) and substitute a symlink.  Root-written paths must not be
+  descendants of a munin-writable directory.
+- Linux fs.protected_symlinks only covers sticky world-writable dirs, not a
+  munin-owned 0755 directory, and root is exempt anyway.
+- STATEDIR cannot be made root-owned because the master dynamically creates
+  and removes lock files and UNIX sockets there (munin_runlock,
+  GraphOld/HTMLOld/LimitsOld/ProcessManager), so pid_file has to move out of
+  it rather than changing STATEDIR's ownership.
+
+Options weighed:
+A) Make LOGDIR root-owned and pre-create the master/CGI log files inside it
+   with their writing users' ownership; move pid_file into LOGDIR.
+B) Dedicated root-owned node dirs (/var/log/munin-node, /run/munin-node),
+   leaving the master's dirs untouched.
+C) Remove root log-file writes entirely: Sys::Syslog / journald only.
+
+For a Debian stable security update, A + a fail-closed code guard is the
+best trade-off: it preserves the documented /var/log/munin/munin-node.log
+path (no logrotate/systemd/admin script churn during the remaining 2.0
+lifetime), requires only a directory ownership change plus pre-created files
+on existing installs (whose master/CGI log files already exist with the
+correct owners).  Configuration or postinst changes alone are not sufficient on
+Debian because dpkg preserves locally modified conffiles, so the code guard
+is mandatory to guarantee the security property independent of conffile
+state.
+
+Implementation:
+- Makefile install-pre: chown LOGDIR root:root 0755, keep STATEDIR and
+  SPOOLDIR owned by $(USER), and pre-create munin-update/graph/html/limits.log
+  as $(USER):$(GROUP) 0640, munin-cgi-graph.log as $(CGIUSER):$(GROUP) 0640
+  (CGI runs as CGIUSER, not $(USER)), and munin-node.log as root:root 0640.
+  Log pre-creation unlinks any symlink left in a previously munin-owned
+  LOGDIR before touching/chowning it, so upgrading cannot follow a planted
+  symlink; chown/chmod use -h.
+- node/munin-node.conf.in: move pid_file to @@LOGDIR@@/munin-node.pid; keep
+  log_file unchanged so upgraded configs are safe on that path once LOGDIR is
+  root-owned.  dev_scripts and docs updated accordingly.
+- master/_bin/munin-check.in: expect root as owner of LOGDIR, otherwise
+  "munin-check --fix" would chown it back to munin and reopen the hole.
+- Munin::Node::SafePath + Munin::Node::Server overrides of post_configure and
+  initialize_logging: fail closed unless every path component is lstat-clean
+  (no symlinks or . / .. in path), directories are owned by root or the
+  opening uid and not group/world writable, and the final target is a
+  regular, non-group/world-writable file owned by the opening uid.  Log files
+  are opened with O_NOFOLLOW|O_APPEND|O_CREAT and the opened inode is
+  verified with fstat before installing it as Net::Server::_SERVER_LOG;
+  pid_file is validated before Net::Server's check_pid_file/create_pid_file.
+  Sys::Syslog, unset log_file and custom log_function are delegated to
+  Net::Server unchanged.
+- Regression tests in node/t/munin_node_safepath.t.
+
+Packaging follow-ups (outside this source tree, needed for a complete DSA):
+- postinst: chown root:adm /var/log/munin (0755) before appending to
+  /var/log/munin/munin-node-configure.log as root, preserve existing
+  master/CGI log file owners, and migrate the pid_file line in
+  /etc/munin/munin-node.conf (and systemd PIDFile= if used) to the new path;
+  unmodified conffiles now fail closed via the guard instead of being
+  silently vulnerable.
+- logrotate: explicit stanzas/owner-preserving create for master/CGI logs
+  and root-owned munin-node.log with HUP; a wildcard such as
+  /var/log/munin/munin-*.log must not apply the master's owner to
+  munin-node.log on rotation.
+- defense in depth (not needed to close this escalation): escape CR and
+  other control characters in logged client commands, which the reporter
+  used to inject a systemd unit line into the log target.
+
+Reported-by: Armaan Sandhu <armaan.sandhu0504@gmail.com>
+Thanks-to: Armaan Sandhu for the private report, the log-rotation
+  reproductions on Debian 13, and coordination of disclosure.
+---
+ Makefile                          |  23 +++++-
+ dev_scripts/start_munin-node      |   2 +-
+ dev_scripts/stop_munin-node       |   4 +-
+ doc/reference/directories.rst     |   4 +
+ doc/reference/munin-node.conf.rst |   2 +-
+ doc/reference/munin-node.rst      |   4 +-
+ doc/reference/munin-run.rst       |   2 +-
+ master/_bin/munin-check.in        |   2 +-
+ node/doc/munin-node.conf.pod      |   2 +-
+ node/lib/Munin/Node/SafePath.pm   | 126 ++++++++++++++++++++++++++++++
+ node/lib/Munin/Node/Server.pm     |  35 ++++++++-
+ node/munin-node.conf.in           |   2 +-
+ node/sbin/munin-node              |   2 +-
+ node/sbin/munin-run               |   2 +-
+ node/t/munin_node_safepath.t      |  86 ++++++++++++++++++++
+ 15 files changed, 284 insertions(+), 14 deletions(-)
+ create mode 100644 node/lib/Munin/Node/SafePath.pm
+ create mode 100644 node/t/munin_node_safepath.t
+
+diff --git a/Makefile b/Makefile
+index 3981b75e..fd58988c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -92,13 +92,34 @@ tags:
+ 
+ install: install-master-prime install-common-prime install-node-prime install-plugins-prime $(JAVA_INSTALL) install-man install-async-prime
+ 
++# Create a log file in the root-owned LOGDIR without following a symlink
++# left behind by an older, munin-owned LOGDIR on upgrade.
++define PRECREATE_LOG
++	if test -L "$(LOGDIR)/$(1)"; then \
++		rm -f -- "$(LOGDIR)/$(1)"; \
++	fi; \
++	touch "$(LOGDIR)/$(1)"; \
++	$(CHOWN) -h $(2) "$(LOGDIR)/$(1)"; \
++	$(CHMOD) -h $(3) "$(LOGDIR)/$(1)"
++endef
++
+ install-pre: $(MAKEFILES)
+ 	@$(CHECKUSER)
+ 	mkdir -p $(LOGDIR)
+ 	mkdir -p $(STATEDIR)
+ 	mkdir -p $(SPOOLDIR)
+ 	mkdir -p $(CONFDIR)
+-	$(CHOWN) $(USER) $(LOGDIR) $(STATEDIR) $(SPOOLDIR)
++	# Root-owned so root's munin-node cannot follow symlinks planted by munin.
++	$(CHOWN) root:root $(LOGDIR)
++	$(CHMOD) 0755 $(LOGDIR)
++	$(CHOWN) $(USER) $(STATEDIR) $(SPOOLDIR)
++	# Pre-create master/CGI logs with their writing user's ownership.
++	$(call PRECREATE_LOG,munin-update.log,$(USER):$(GROUP),0640)
++	$(call PRECREATE_LOG,munin-graph.log,$(USER):$(GROUP),0640)
++	$(call PRECREATE_LOG,munin-html.log,$(USER):$(GROUP),0640)
++	$(call PRECREATE_LOG,munin-limits.log,$(USER):$(GROUP),0640)
++	$(call PRECREATE_LOG,munin-cgi-graph.log,$(CGIUSER):$(GROUP),0640)
++	$(call PRECREATE_LOG,munin-node.log,root:root,0640)
+ 
+ install-master-prime: $(INFILES_MASTER) install-pre install-master
+ 	mkdir -p $(CONFDIR)/templates
+diff --git a/dev_scripts/start_munin-node b/dev_scripts/start_munin-node
+index 02babdd8..982df827 100755
+--- a/dev_scripts/start_munin-node
++++ b/dev_scripts/start_munin-node
+@@ -4,7 +4,7 @@ FINDBIN=$(cd -- "$(dirname "$0")" && pwd)
+ . "$FINDBIN/common.sh"
+ 
+ 
+-if [ -f "$DESTDIR/var/run/munin/munin-node.pid" ]; then
++if [ -f "$DESTDIR/opt/munin/log/munin/munin-node.pid" ]; then
+     echo "Pid file found. Not starting"
+ else
+     env "PERL5LIB=$PERLLIB" "$DESTDIR/opt/munin/sbin/munin-node" "$@"
+diff --git a/dev_scripts/stop_munin-node b/dev_scripts/stop_munin-node
+index 77536a2d..f0195b86 100755
+--- a/dev_scripts/stop_munin-node
++++ b/dev_scripts/stop_munin-node
+@@ -4,8 +4,8 @@ FINDBIN=$(cd -- "$(dirname "$0")" && pwd)
+ . "$FINDBIN/common.sh"
+ 
+ 
+-if [ -f "$DESTDIR/var/run/munin/munin-node.pid" ]; then
+-    xargs kill <"$DESTDIR/var/run/munin/munin-node.pid"
++if [ -f "$DESTDIR/opt/munin/log/munin/munin-node.pid" ]; then
++    xargs kill <"$DESTDIR/opt/munin/log/munin/munin-node.pid"
+ else 
+     echo "Pid file not found. Not stopping"
+ fi
+diff --git a/doc/reference/directories.rst b/doc/reference/directories.rst
+index e40e045f..5bfc9394 100644
+--- a/doc/reference/directories.rst
++++ b/doc/reference/directories.rst
+@@ -43,3 +43,7 @@ logdir
+ ======
+ 
+ Contains the log files for each munin program.
++
++This directory is owned by root so that the root-run ``munin-node`` cannot
++follow a symlink planted by the ``munin`` user.  Master/CGI log files are
++pre-created with their writing user's ownership and must keep it on rotation.
+diff --git a/doc/reference/munin-node.conf.rst b/doc/reference/munin-node.conf.rst
+index 91074d77..a8c7a998 100644
+--- a/doc/reference/munin-node.conf.rst
++++ b/doc/reference/munin-node.conf.rst
+@@ -162,7 +162,7 @@ A pretty normal configuration file:
+ 
+   log_level 4
+   log_file  /var/log/munin/munin-node.log
+-  pid_file  /var/run/munin-node.pid
++  pid_file  /var/log/munin/munin-node.pid
+ 
+   ignore_file \.bak$
+   ignore_file ^README$
+diff --git a/doc/reference/munin-node.rst b/doc/reference/munin-node.rst
+index 45f354be..7f81f075 100644
+--- a/doc/reference/munin-node.rst
++++ b/doc/reference/munin-node.rst
+@@ -61,7 +61,7 @@ FILES
+ 
+ :ref:`/etc/munin/plugin-conf.d/* <pluginconfdir>`
+ 
+-:ref:`/var/run/munin/munin-node.pid <rundir>`
++:ref:`/var/log/munin/munin-node.pid <logdir>`
+ 
+ :ref:`/var/log/munin/munin-node.log <logdir>`
+ 
+@@ -81,7 +81,7 @@ Example configuration
+   host_name random.example.org
+   log_level 4
+   log_file /var/log/munin/munin-node.log
+-  pid_file /var/run/munin/munin-node.pid
++  pid_file /var/log/munin/munin-node.pid
+   background 1
+   setsid 1
+ 
+diff --git a/doc/reference/munin-run.rst b/doc/reference/munin-run.rst
+index e88e1254..950ce1a6 100644
+--- a/doc/reference/munin-run.rst
++++ b/doc/reference/munin-run.rst
+@@ -68,7 +68,7 @@ FILES
+ 
+ :ref:`/etc/munin/plugin-conf.d/* <pluginconfdir>`
+ 
+-:ref:`/var/run/munin/munin-node.pid <rundir>`
++:ref:`/var/log/munin/munin-node.pid <logdir>`
+ 
+ :ref:`/var/log/munin/munin-node.log <logdir>`
+ 
+diff --git a/master/_bin/munin-check.in b/master/_bin/munin-check.in
+index 0408ed92..1f658bb8 100644
+--- a/master/_bin/munin-check.in
++++ b/master/_bin/munin-check.in
+@@ -149,7 +149,7 @@ for dir in @@DBDIR@@/*; do
+ done
+ 
+ echo "check miscellaneous"
+-norec=yes owner_ok @@LOGDIR@@ @@USER@@
++norec=yes owner_ok @@LOGDIR@@ root
+ 
+ norec=yes owner_ok @@DBDIR@@ @@USER@@
+ norec=yes perm_ok @@DBDIR@@ 755
+diff --git a/node/doc/munin-node.conf.pod b/node/doc/munin-node.conf.pod
+index 0418deed..948d2e5b 100644
+--- a/node/doc/munin-node.conf.pod
++++ b/node/doc/munin-node.conf.pod
+@@ -143,7 +143,7 @@ A pretty normal configuration file:
+ 	log_level 4
+ 	log_file /var/log/munin/munin-node.log
+ 	port 4949
+-	pid_file /var/run/munin-node.pid
++	pid_file /var/log/munin/munin-node.pid
+ 	background 1
+ 	setsid 1
+ 
+diff --git a/node/lib/Munin/Node/SafePath.pm b/node/lib/Munin/Node/SafePath.pm
+new file mode 100644
+index 00000000..cf75b3c6
+--- /dev/null
++++ b/node/lib/Munin/Node/SafePath.pm
+@@ -0,0 +1,126 @@
++package Munin::Node::SafePath;
++
++use strict;
++use warnings;
++
++use English qw(-no_match_vars);
++use Errno qw(ENOENT);
++use Exporter qw(import);
++use Fcntl qw(O_WRONLY O_APPEND O_CREAT O_NOFOLLOW :mode);
++use IO::Handle;
++
++use constant GROUP_OTHER_WRITE => oct('022');
++
++our @EXPORT_OK = qw(assert_safe_path open_safe_log);
++
++# Reject symlinks and paths traversable/writable by another user.
++sub assert_safe_path {
++    my ($path, $uid, $allow_missing) = @_;
++
++    die "Unsafe path: undefined or relative path\n"
++        unless defined $path && $path =~ m{\A/};
++
++    # Untaint: only characters valid for a configuration file path.
++    $path =~ m{\A(/[\w.\-/]*)\z}
++        or die "Unsafe path: invalid characters in '$path'\n";
++    my $clean = $1;
++
++    my @parts = grep { length } split m{/+}, $clean;
++    my $current = '/';
++    my $last = $#parts;
++
++    for my $i (0 .. $last) {
++        my $part = $parts[$i];
++        $part =~ m{\A([^\0/]+)\z}
++            or die "Unsafe path: invalid path component\n";
++        $part = $1;
++        die "Unsafe path: '.' or '..' component in '$path'\n"
++            if $part eq '.' || $part eq '..';
++        $current = ($current eq '/' ? '' : $current) . "/$part";
++
++        my @stat = lstat($current);
++        if (!@stat) {
++            die "Unsafe path: cannot stat '$current': $OS_ERROR\n"
++                unless $i == $last && $allow_missing && $! == ENOENT;
++            last;
++        }
++
++        my $mode = $stat[2];
++        my $owner = $stat[4];
++
++        die "Unsafe path: symlink in '$current'\n" if S_ISLNK($mode);
++        die "Unsafe path: '$current' is writable by group or others\n"
++            if $mode & GROUP_OTHER_WRITE;
++
++        if ($i == $last) {
++            die "Unsafe path: '$current' is not a regular file\n"
++                unless S_ISREG($mode);
++            die "Unsafe path: '$current' is not owned by uid $uid\n"
++                unless $owner == $uid;
++        }
++        else {
++            die "Unsafe path: '$current' is not a directory\n"
++                unless S_ISDIR($mode);
++            die "Unsafe path: '$current' is not owned by uid $uid or root\n"
++                unless $owner == $uid || $owner == 0;
++        }
++    }
++
++    return $clean;
++}
++
++# Safely open an append-only log file, then verify the *opened* inode (not
++# just the path) so a replacement between lstat() and open() is detected.
++sub open_safe_log {
++    my ($path, $uid) = @_;
++
++    $path = assert_safe_path($path, $uid, 1);
++
++    sysopen(my $fh, $path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0640)
++        or die "Could not open log file '$path': $OS_ERROR\n";
++
++    my @stat = stat($fh)
++        or die "Could not stat opened log file '$path': $OS_ERROR\n";
++
++    die "Unsafe log file '$path': not a regular file\n"
++        unless S_ISREG($stat[2]);
++    die "Unsafe log file '$path': not owned by uid $uid\n"
++        unless $stat[4] == $uid;
++    die "Unsafe log file '$path': writable by group or others\n"
++        if $stat[2] & GROUP_OTHER_WRITE;
++
++    $fh->autoflush(1);
++
++    return $fh;
++}
++
++1;
++
++__END__
++
++=head1 NAME
++
++Munin::Node::SafePath - Fail-closed path validation for root-owned daemon files
++
++=head1 SYNOPSIS
++
++ use Munin::Node::SafePath qw(assert_safe_path open_safe_log);
++
++ assert_safe_path($pid_file, $>);
++ my $log_fh = open_safe_log($log_file, $>);
++
++=head1 DESCRIPTION
++
++Fail closed unless every path component is symlink-free, non-group/world-writable
++and owned by the uid performing the open (or root for parent directories), and
++the final target is a regular file owned by that uid.
++
++=head2 assert_safe_path($path, $uid, $allow_missing)
++
++Validate a path without opening it; returns the untainted path.
++
++=head2 open_safe_log($path, $uid)
++
++Validate and open an append-only log file, then verify the opened inode.
++
++=cut
+diff --git a/node/lib/Munin/Node/Server.pm b/node/lib/Munin/Node/Server.pm
+index 7f98b1ac..936de112 100644
+--- a/node/lib/Munin/Node/Server.pm
++++ b/node/lib/Munin/Node/Server.pm
+@@ -5,7 +5,7 @@ use base qw(Net::Server::Fork);
+ use strict;
+ use warnings;
+ 
+-use English qw(-no_match_vars);
++use English qw($EFFECTIVE_USER_ID $EVAL_ERROR $PROGRAM_NAME);
+ 
+ use Munin::Node::Config;
+ use Munin::Common::Daemon;
+@@ -13,6 +13,7 @@ use Munin::Common::Defaults;
+ use Munin::Common::Timeout;
+ use Munin::Common::TLSServer;
+ use Munin::Node::Logger;
++use Munin::Node::SafePath qw(assert_safe_path open_safe_log);
+ use Munin::Node::Session;
+ use Munin::Node::Utils;
+ 
+@@ -163,6 +164,38 @@ sub default_values {
+ }
+ 
+ 
++# Validate root-opened paths before Net::Server follows them.
++sub post_configure {
++    my $self = shift;
++    my $prop = $self->{'server'};
++
++    if (defined $prop->{'pid_file'} && length $prop->{'pid_file'}) {
++        assert_safe_path($prop->{'pid_file'}, $EFFECTIVE_USER_ID, 1);
++    }
++
++    return $self->SUPER::post_configure();
++}
++
++
++sub initialize_logging {
++    my $self = shift;
++    my $prop = $self->{'server'};
++
++    # Let Net::Server handle STDERR, Sys::Syslog and custom log functions.
++    return $self->SUPER::initialize_logging()
++        if !defined $prop->{'log_file'}
++        || $prop->{'log_file'} eq ''
++        || defined $prop->{'log_function'}
++        || $prop->{'log_file'} =~ m{\A[a-zA-Z]\w*(?:::[a-zA-Z]\w*)*\z};
++
++    # Net::Server dups STDERR from this glob (including Munin::Node::Logger).
++    *Net::Server::_SERVER_LOG = open_safe_log($prop->{'log_file'}, $EFFECTIVE_USER_ID);
++    push @{ $prop->{'chown_files'} }, $prop->{'log_file'};
++
++    return;
++}
++
++
+ sub _process_command_line {
+     my ($session, $cmd_line) = @_;
+ 
+diff --git a/node/munin-node.conf.in b/node/munin-node.conf.in
+index b50bed09..b46b6e09 100644
+--- a/node/munin-node.conf.in
++++ b/node/munin-node.conf.in
+@@ -4,7 +4,7 @@
+ 
+ log_level 4
+ log_file @@LOGDIR@@/munin-node.log
+-pid_file @@STATEDIR@@/munin-node.pid
++pid_file @@LOGDIR@@/munin-node.pid
+ 
+ background 1
+ setsid 1
+diff --git a/node/sbin/munin-node b/node/sbin/munin-node
+index 00baa2c9..94d74d7c 100755
+--- a/node/sbin/munin-node
++++ b/node/sbin/munin-node
+@@ -201,7 +201,7 @@ may enable debugging. [--nopidebug]
+     @@CONFDIR@@/munin-node.conf
+     @@CONFDIR@@/plugins/*
+     @@CONFDIR@@/plugin-conf.d/*
+-    @@STATEDIR@@/munin-node.pid
++    @@LOGDIR@@/munin-node.pid
+     @@LOGDIR@@/munin-node.log
+ 
+ =head1 VERSION
+diff --git a/node/sbin/munin-run b/node/sbin/munin-run
+index c548bf22..8cb47cb1 100755
+--- a/node/sbin/munin-run
++++ b/node/sbin/munin-run
+@@ -510,7 +510,7 @@ See "man systemd.exec" for the documentation of systemd's properties.
+     @@CONFDIR@@/munin-node.conf
+     @@CONFDIR@@/plugins/*
+     @@CONFDIR@@/plugin-conf.d/*
+-    @@STATEDIR@@/munin-node.pid
++    @@LOGDIR@@/munin-node.pid
+     @@LOGDIR@@/munin-node.log
+ 
+ =head1 VERSION
+diff --git a/node/t/munin_node_safepath.t b/node/t/munin_node_safepath.t
+new file mode 100644
+index 00000000..db8e8d2f
+--- /dev/null
++++ b/node/t/munin_node_safepath.t
+@@ -0,0 +1,86 @@
++use strict;
++use warnings;
++
++use Test::More;
++use English qw(-no_match_vars $EVAL_ERROR $EFFECTIVE_USER_ID);
++use File::Temp qw(tempdir);
++use Fcntl qw(:mode);
++
++use FindBin;
++use lib "$FindBin::Bin/../lib";
++use lib "$FindBin::Bin/../../common/lib";
++
++use Munin::Node::SafePath qw(assert_safe_path open_safe_log);
++
++my $uid = $EFFECTIVE_USER_ID;
++# Use a parent owned by the current user (not world-writable /tmp).
++my $dir = tempdir(DIR => $FindBin::Bin, CLEANUP => 1);
++my $log = "$dir/munin-node.log";
++
++# A missing final file is allowed so the daemon can create it.
++ok(assert_safe_path($log, $uid, 1), 'missing final file is allowed');
++
++my $fh = open_safe_log($log, $uid);
++ok(defined $fh, 'open_safe_log creates and opens the log file');
++print {$fh} "first line\n";
++close $fh or die "close failed: $!";
++
++open my $check, '<', $log or die "open failed: $!";
++is(<$check>, "first line\n", 'log file is writable');
++close $check;
++
++ok(open_safe_log($log, $uid), 'existing root-owned log file is accepted');
++
++# Existing final file must not be group/world writable.
++chmod 0664, $log or die "chmod failed: $!";
++eval { assert_safe_path($log, $uid) };
++like($EVAL_ERROR, qr/writable by group or others/, 'group/world-writable file is rejected');
++chmod 0640, $log or die "chmod failed: $!";
++
++# Symlink in the final component is rejected even with O_NOFOLLOW.
++my $target = "$dir/target";
++open my $t, '>', $target or die "open failed: $!";
++print {$t} "secret\n";
++close $t;
++my $symlink = "$dir/link.log";
++symlink($target, $symlink) or die "symlink failed: $!";
++eval { open_safe_log($symlink, $uid) };
++like($EVAL_ERROR, qr/symlink/, 'symlink at final component is rejected');
++
++# Symlink in a parent component is rejected (including via pid_file checks).
++my $linkdir = "$dir/parent-link";
++symlink($dir, $linkdir) or die "symlink failed: $!";
++eval { assert_safe_path("$linkdir/foo.pid", $uid, 1) };
++like($EVAL_ERROR, qr/symlink/, 'symlink in parent component is rejected');
++
++# A directory writable by the group or others is rejected.
++my $writable = "$dir/group-writable";
++mkdir $writable, 0775 or die "mkdir failed: $!";
++chmod 0775, $writable or die "chmod failed: $!";
++eval { assert_safe_path("$writable/munin-node.log", $uid, 1) };
++like($EVAL_ERROR, qr/writable by group or others/, 'group-writable parent is rejected');
++
++# Intermediate component must be a directory.
++open my $plain, '>', "$dir/plain" or die "open failed: $!";
++close $plain;
++eval { assert_safe_path("$dir/plain/child", $uid, 1) };
++like($EVAL_ERROR, qr/not a directory/, 'non-directory parent is rejected');
++
++# Relative and malformed paths are rejected.
++eval { assert_safe_path('var/log/munin/munin-node.log', $uid, 1) };
++like($EVAL_ERROR, qr/relative/, 'relative path is rejected');
++eval { assert_safe_path("/$dir/../$dir/ok", $uid, 1) };
++like($EVAL_ERROR, qr/\.\./, 'dotdot traversal is rejected');
++
++# Ownership mismatch can only be tested when running as root.
++SKIP: {
++    skip 'cannot chown to another uid without root', 1 if $uid != 0;
++    my $other = "$dir/other-owner.log";
++    open my $o, '>', $other or die "open failed: $!";
++    close $o;
++    chown 65534, 65534, $other or die "chown failed: $!";
++    eval { assert_safe_path($other, 0, 0) };
++    like($EVAL_ERROR, qr/not owned by uid 0/, 'file owned by another uid is rejected');
++}
++
++done_testing();
+-- 
+2.47.3
+

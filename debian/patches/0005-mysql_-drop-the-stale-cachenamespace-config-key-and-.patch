@@ -1,0 +1,61 @@
+From 7f3946268629011c9c3adf40c1fd6927a39609f8 Mon Sep 17 00:00:00 2001
+From: Steve SCHNEPP <steve.schnepp@pwkf.org>
+Date: Wed, 30 Dec 2026 16:56:03 +0000
+Subject: [PATCH 5/7] mysql_: drop the stale cachenamespace config key and docs
+
+Follow-up to a33604801: with the shared memory cache gone the
+'cache_namespace' entry in %config was dead code (no reader left), and
+the CONFIGURATION section still claimed env.cachenamespace was
+mandatory.  The setting stays accepted and ignored for existing
+plugin-conf.d files; the examples no longer show it.
+---
+ plugins/node.d/mysql_.in | 11 +++++------
+ 1 file changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/plugins/node.d/mysql_.in b/plugins/node.d/mysql_.in
+index b91a931c..3010354d 100644
+--- a/plugins/node.d/mysql_.in
++++ b/plugins/node.d/mysql_.in
+@@ -30,8 +30,11 @@ name like mysql_<GRAPH> to this script.
+ 
+ If you need to run against multiple MySQL instances on the same host,
+ create your symlinks with names like mysql<N>_<GRAPH> where N is any
+-non-negative integer. You must also set the env.cachenamespace variable
+-to a unique value for each group of symlinks.
++non-negative integer.
++
++(The legacy env.cachenamespace setting is no longer needed: the shared
++memory cache it named was removed for security reasons.  It is still
++accepted and ignored.)
+ 
+ To get a list of symlinks that can be created, run:
+ 
+@@ -50,17 +53,14 @@ Non-default example:
+     env.mysqlconnection DBI:mysql:information_schema;host=127.0.0.1;port=3306
+     env.mysqluser munin
+     env.mysqlpassword geheim
+-    env.cachenamespace munin_mysql_pri
+   [mysql2_*]
+     env.mysqlconnection DBI:mysql:information_schema;host=127.0.0.1;port=13306
+     env.mysqluser munin
+     env.mysqlpassword ryuWyawEv
+-    env.cachenamespace munin_mysql_alt
+   [mysql10_*]
+     user munin
+     env.mysqluser munin
+     env.mysqlconnection DBI:mysql:information_schema;mysql_read_default_file=/etc/munin/.my-10.cnf
+-    env.cachenamespace munin_mysql_10
+     # here the [client] section of /etc/munin/.my-10.cnf is read. socket= can
+     # be specified here.
+ 
+@@ -188,7 +188,6 @@ my %config = (
+     'dsn'        => $ENV{'mysqlconnection'} || 'DBI:mysql:information_schema',
+     'user'       => $ENV{'mysqluser'}       || 'root',
+     'password'   => $ENV{'mysqlpassword'}   || '',
+-    'cache_namespace' => $ENV{'cachenamespace'} || 'munin_mysql',
+ );
+ 
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,301 @@
+From bc1791a3d1e1ca9492e0a24916c51666cad736b5 Mon Sep 17 00:00:00 2001
+From: Steve SCHNEPP <steve.schnepp@pwkf.org>
+Date: Wed, 30 Dec 2026 19:26:30 +0000
+Subject: [PATCH 7/7] limits: pass contact command values as argv, never as
+ shell code
+
+The contact "command" was built by message_expand() embedding
+node-supplied values (host, plugin, group, label, extinfo, ...) and
+then exec'd as a single scalar, which perl hands to sh -c.  Any
+munin-node could therefore get arbitrary commands run on the master as
+the munin user by putting shell metacharacters in data it reports -
+via a malicious plugin/service name, host_name, notify_alias, field
+label or extinfo - triggered by the next alert.  The shipped example
+config (etc/munin.conf.sample:79) contains exactly such a command
+(mail -s "Munin ${var:worst}: ${var:group}::${var:host}::${var:plugin}"),
+so un-commenting the documented example was enough to be exposed.
+
+Fix: message_expand() gains a "command mode" (third argument): every
+value taken from the config/datafile is collected in an array and a
+"${N}" placeholder is emitted instead.  The child now execs
+  /bin/sh -c <template> munin-contact <values...>
+so the shell expands the placeholders from argv and never parses
+node-supplied data as code.  Braces are required for N >= 10 in POSIX
+sh (bare "$10" is "$1" followed by "0").  The template itself
+(admin-owned) is untouched, so existing configs render identically:
+values with spaces still stay a single word inside the admin's
+quotes, exactly as before.  The pipe-reuse identity check now includes
+the expanded values, length-prefixed so NUL bytes in values cannot
+collide, preserving the old behaviour of re-exec'ing when e.g. the
+per-host subject changes.
+
+Text messages are unaffected: they go to the contact's stdin as data.
+Lines starting with '~' in the piped text are neutralised, since older
+mailers treat ~! etc. as escape commands executed as the munin user.
+
+Trade-off: ${strtrunc:} no longer truncates the value itself in
+command mode (it still truncates static template text); truncation is
+a display nicety for NSCA message bodies, not a correctness or
+security requirement.  Another trade-off: contact commands must
+double-quote the placeholders (as in etc/munin.conf.sample); inside
+single quotes the shell leaves "${N}" literal.  Documented in
+UPGRADING.
+
+Verified: unit tests for placeholder/argument ordering across var,
+loop and if branches, plus an end-to-end run of munin-limits against
+a crafted datafile.storable - the injected payload no longer executes
+while the value is still delivered verbatim to the contact as argv.
+
+Reported-by: @thecasual
+Thanks-to: Sam Wallace (@thecasual) for the private report, PoC and
+  suggested patch; without his report we would not have looked at this
+  code at all.
+---
+ UPGRADING                            |  9 ++++
+ master/lib/Munin/Master/LimitsOld.pm | 58 +++++++++++++++++++----
+ master/t/munin_master_limitsold.t    | 71 +++++++++++++++++++++++++++-
+ 3 files changed, 128 insertions(+), 10 deletions(-)
+
+diff --git a/UPGRADING b/UPGRADING
+index a1b6c9d6..58462bdb 100644
+--- a/UPGRADING
++++ b/UPGRADING
+@@ -48,6 +48,15 @@ upgrading an existing installation, take note of:
+    "munin-check --fix-permissions" no longer chowns it back to
+    "munin".
+ 
++Contact command quoting (2.0 security update)
++---------------------------------------------
++
++munin-limits now passes values expanded from ${var:...} in a contact's
++"command" as shell positional parameters instead of embedding them in
++the shell script.  Double-quote the placeholders in contact commands
++(as in etc/munin.conf.sample); inside single quotes the shell will not
++expand them.
++
+ From Munin 1.4
+ -------------------------
+ 
+diff --git a/master/lib/Munin/Master/LimitsOld.pm b/master/lib/Munin/Master/LimitsOld.pm
+index 4500dca2..6546d6bd 100644
+--- a/master/lib/Munin/Master/LimitsOld.pm
++++ b/master/lib/Munin/Master/LimitsOld.pm
+@@ -704,9 +704,24 @@ sub generate_service_message {
+                 "text",
+                 $default_text{$c} || $default_text{"default"}));
+         my $txt = message_expand($hash, $pretxt, "");
+-        my $cmd = message_expand($hash, $precmd, "");
++        # Command mode: node-supplied values are collected in @contact_args
++        # and $cmd only receives "${N}" placeholders (see message_expand), so
++        # the shell never parses them as code.
++        my @contact_args = ();
++        my $cmd = message_expand($hash, $precmd, \@contact_args);
++        # Pipe identity: as before, when the values were baked into $cmd,
++        # the pipe is reused only while command AND expanded values are
++        # unchanged (e.g. a per-host subject still re-execs per host).
++        # Length-prefixing avoids collisions even if a value contains NUL.
++        my $cmd_signature = length($cmd) . ':' . $cmd;
++        for my $arg (@contact_args) {
++            $cmd_signature .= length($arg) . ':' . $arg;
++        }
+         $txt =~ s/\\n/\n/g;
+         $txt =~ s/\\t/\t/g;
++        # Node-supplied text ends up on the contact's stdin; older mailers
++        # interpret a leading '~' as an escape command (e.g. ~!shell).
++        $txt =~ s/(^|\n)~/$1_/g;
+ 
+         if($cmd =~ /^\s*([|><]+)/) {
+             WARN "[WARNING] Found \"$1\" at beginning of command.  This should no longer be necessary and will be removed from the command before execution";
+@@ -723,7 +738,7 @@ sub generate_service_message {
+             $pipe = undef;
+             munin_set($contactobj, "pipe", undef);
+         }
+-        elsif ($curcmd and $curcmd ne $cmd) {
++        elsif ($curcmd and $curcmd ne $cmd_signature) {
+             DEBUG "[DEBUG] Resetting pipe for $c because the command has changed";
+             close($pipe) or WARN "[WARNING] Failed to close pipe for $c: $!";
+             $pipe = undef;
+@@ -740,7 +755,7 @@ sub generate_service_message {
+ 
+                 close $r;
+                 $pipe = $w;
+-                munin_set($contactobj, "pipe_command", $cmd);
++                munin_set($contactobj, "pipe_command", $cmd_signature);
+                 munin_set($contactobj, "pipe",         $pipe);
+                 munin_set($contactobj, "num_messages", 0);
+                 $curmess = 0;
+@@ -753,7 +768,15 @@ sub generate_service_message {
+                 # See https://github.com/munin-monitoring/munin/issues/382
+                 # and https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=291168.
+                 close(STDOUT);
+-                exec($cmd) or WARN "[WARNING] Failed to exec for contact $c in pid $$";
++                if (@contact_args) {
++                    # $cmd holds "${N}" placeholders; the raw values are
++                    # passed as argv (sh -c script name args...) so
++                    # node-supplied data is never parsed as shell code.
++                    exec('/bin/sh', '-c', $cmd, 'munin-contact', @contact_args)
++                        or WARN "[WARNING] Failed to exec for contact $c in pid $$";
++                } else {
++                    exec($cmd) or WARN "[WARNING] Failed to exec for contact $c in pid $$";
++                }
+                 exit;
+             }
+         }
+@@ -774,6 +797,14 @@ sub generate_service_message {
+ sub message_expand {
+     my $hash = shift;
+     my $text = shift;
++    # Optional array reference ("command mode"): every value taken from the
++    # config/datafile is collected there instead of being embedded, and a
++    # "${N}" placeholder is emitted.  The caller passes the collected values
++    # as argv to the shell, so node-supplied data is never parsed as shell
++    # code.  Braces are required for N >= 10 (POSIX sh reads "$10" as "$1"
++    # followed by "0").  Text messages (third argument empty) keep embedding
++    # values verbatim: they are written to the contact's stdin as data.
++    my $args = shift;
+     my @res  = ();
+ 
+ 
+@@ -797,7 +828,13 @@ sub message_expand {
+         }
+ 
+         if ($a[0] =~ /^\{var:(\S+)\}$/) {
+-            $a[0] = munin_get($hash, $1, "");
++            my $val = munin_get($hash, $1, "");
++            if ($args) {
++                push @$args, $val;
++                $a[0] = '${' . scalar @$args . '}';
++            } else {
++                $a[0] = $val;
++            }
+         }
+         elsif ($a[0] =~ /^\{loop<([^>]+)>:\s*(\S+)\s(.+)\}$/) {
+             my $d      = $1;
+@@ -808,7 +845,7 @@ sub message_expand {
+             if ($fields) {
+                 foreach my $sub (split /\s+/, $fields) {
+                     if (defined $hash->{$sub}) {
+-                        push @res, message_expand($hash->{$sub}, $t);
++                        push @res, message_expand($hash->{$sub}, $t, $args);
+                     }
+                 }
+             }
+@@ -822,7 +859,7 @@ sub message_expand {
+             if ($fields) {
+                 foreach my $sub (split /\s+/, $fields) {
+                     if (defined $hash->{$sub}) {
+-                        push @res, message_expand($hash->{$sub}, $t);
++                        push @res, message_expand($hash->{$sub}, $t, $args);
+                     }
+                 }
+             }
+@@ -831,7 +868,10 @@ sub message_expand {
+         elsif ($a[0] =~ /^\{strtrunc:\s*(\S+)\s(.+)\}$/) {
+             my $f = "%." . $1 . "s";
+             my $t = $2;
+-            $a[0] = sprintf($f, message_expand($hash, $t));
++            # In command mode the expansion may be a "${N}" placeholder, which
++            # sprintf() leaves alone - truncation is a display nicety for the
++            # NSCA text and is intentionally skipped for the value itself.
++            $a[0] = sprintf($f, message_expand($hash, $t, $args));
+         }
+         elsif ($a[0] =~ /^\{if:\s*(\!)?(\S+)\s(.+)\}$/) {
+             my $n     = $1;
+@@ -843,7 +883,7 @@ sub message_expand {
+             $check = (!$check) if $n;
+ 
+             if ($check) {
+-                $res .= message_expand($hash, $t);
++                $res .= message_expand($hash, $t, $args);
+             }
+             $a[0] = $res;
+         }
+diff --git a/master/t/munin_master_limitsold.t b/master/t/munin_master_limitsold.t
+index af3a26cb..a476b4d8 100644
+--- a/master/t/munin_master_limitsold.t
++++ b/master/t/munin_master_limitsold.t
+@@ -2,7 +2,7 @@
+ use warnings;
+ use strict;
+ 
+-use Test::More tests => 8;
++use Test::More tests => 17;
+ 
+ use_ok('Munin::Master::LimitsOld');
+ 
+@@ -43,3 +43,72 @@ is(
+     'cost is 5$ per unit h1',
+     'bare dollar in template is literal and terminates'
+ );
++
++# --- command mode: node-supplied values must never be embedded ---
++# The contact "command" is exec'd through the shell; values coming from
++# the datafile (a node controls them) have to be passed as argv instead.
++my $exp_hash = {
++    worst  => 'CRITICAL',
++    group  => 'g',
++    host   => 'h1',
++    plugin => 'pwn"; touch /tmp/x; echo "y',
++    fields => 'f1 f2',
++    f1     => { label => 'Label one', value => '1' },
++    f2     => { label => 'Label two', value => '2' },
++};
++
++is(
++    Munin::Master::LimitsOld::message_expand(
++        $exp_hash, 'host=${var:host}', ''
++    ),
++    'host=h1',
++    'text mode still embeds raw values (message goes to stdin as data)'
++);
++
++my @args = ();
++my $cmd  = Munin::Master::LimitsOld::message_expand(
++    $exp_hash,
++    'mail -s "Munin ${var:worst}: ${var:group}::${var:host}::${var:plugin}" u@h',
++    \@args
++);
++is( $cmd, 'mail -s "Munin ${1}: ${2}::${3}::${4}" u@h',
++    'command mode emits ${N} placeholders instead of values' );
++is_deeply(
++    \@args,
++    [ 'CRITICAL', 'g', 'h1', 'pwn"; touch /tmp/x; echo "y' ],
++    'command mode collects the raw values in order'
++);
++
++@args = ();
++$cmd = Munin::Master::LimitsOld::message_expand(
++    $exp_hash, '${loop<,>:fields ${var:label}=${var:value}}', \@args );
++is( $cmd, '${1}=${2},${3}=${4}', 'loop placeholders stay in output order' );
++is_deeply( \@args, [ 'Label one', '1', 'Label two', '2' ],
++    'loop collects values in order' );
++
++@args = ();
++$cmd = Munin::Master::LimitsOld::message_expand(
++    $exp_hash, 'x${if:nosuchfield ignored}y${var:host}z', \@args );
++is( $cmd, 'xy${1}z',
++    'false if-branch contributes no text and no arguments' );
++is_deeply( \@args, ['h1'], 'only taken branches collect values' );
++
++# POSIX sh needs ${10} for arguments beyond the 9th; bare $10 is $1 followed
++# by a literal 0.
++my $many_hash = {};
++my $many_tmpl = 'echo ';
++for my $i (1 .. 10) {
++    $many_hash->{"q$i"} = chr(96 + $i) x 2;
++    $many_tmpl .= '${var:q' . $i . '}';
++}
++@args = ();
++$cmd = Munin::Master::LimitsOld::message_expand($many_hash, $many_tmpl, \@args);
++open my $sh, '-|', '/bin/sh', '-c', $cmd, 'munin-contact', @args
++    or die "cannot run /bin/sh: $!";
++my $out = do { local $/; <$sh> };
++close $sh or die "cannot close /bin/sh pipe: $!";
++is( $out, "aabbccddeeffgghhiijj\n",
++    'placeholders beyond $9 expand from the right argv element' );
++is_deeply( \@args,
++    [ 'aa', 'bb', 'cc', 'dd', 'ee', 'ff', 'gg', 'hh', 'ii', 'jj' ],
++    'all ten values are collected as argv' );
+-- 
+2.47.3
+

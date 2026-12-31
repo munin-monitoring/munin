@@ -1,0 +1,7 @@
+0001-Fix-root-symlink-attack-via-munin-node-log_file-and-.patch
+0002-Pre-create-munin-cgi-html.log-and-group-write-the-CG.patch
+0003-Backport-fixes-for-munin-check-symlink-quoting-issue.patch
+0004-munin-check-check-the-root-owned-logdir-layout-close.patch
+0005-mysql_-drop-the-stale-cachenamespace-config-key-and-.patch
+0006-limits-do-not-spin-forever-on-a-bare-in-a-message-te.patch
+0007-limits-pass-contact-command-values-as-argv-never-as-.patch
