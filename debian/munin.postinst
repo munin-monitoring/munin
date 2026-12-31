@@ -5,7 +5,7 @@ set -e
 prevver="$2"
 
 initperms() {
-       chown munin:adm /var/log/munin
+       chown root:adm /var/log/munin
        chmod 755 /var/log/munin
 
        chown munin:munin /var/lib/munin
@@ -27,6 +27,10 @@ initperms() {
        mkdir -p /var/lib/munin/cgi-tmp
        chown munin:www-data /var/lib/munin/cgi-tmp
        chmod 775 /var/lib/munin/cgi-tmp
+}
+
+fix_owner() {
+       test -O /var/log/munin || chown root /var/log/munin
 }
 
 apache_install() {
@@ -52,6 +56,8 @@ case "$1" in
 		if [ -z "$2" ] ; then
 			initperms
 			apache_install "$@"
+		else
+			fix_owner
 		fi
 		;;
 esac
