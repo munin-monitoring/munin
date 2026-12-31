@@ -1,5 +1,24 @@
 -*- text -*-
 
+munin-2.0.80, 2026-12-31
+
+Kenyon Ralph (1):
+      http_loadtime: Sanitize field names for URLs with query strings (#1722)
+
+Steve SCHNEPP (7):
+      Fix root symlink attack via munin-node log_file and pid_file
+      Pre-create munin-cgi-html.log and group-write the CGI logs in install-pre
+      Backport fixes for munin-check symlink/quoting issues and mysql_ cache RCE
+      munin-check: check the root-owned logdir layout; close perl option injection
+      mysql_: drop the stale cachenamespace config key and docs
+      limits: do not spin forever on a bare '$' in a message template
+      limits: pass contact command values as argv, never as shell code
+
+soujit (2):
+      http_loadtime: Sanitize Munin field names for HTTP targets
+      http_loadtime: Test field names and cookie compatibility
+
+
 munin-2.0.79, 2026-11-27
 
 Kenyon Ralph (3):
