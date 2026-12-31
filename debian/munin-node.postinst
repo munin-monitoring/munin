@@ -5,11 +5,15 @@ set -e
 prevver="$2"
 
 initperms() {
-	chown munin:adm /var/log/munin
+	chown root:adm /var/log/munin
 	chmod 755 /var/log/munin
 
 	chown root:munin /etc/munin/plugin-conf.d
 	chmod 750 /etc/munin/plugin-conf.d
+}
+
+fix_owner() {
+       test -O /var/log/munin || chown root /var/log/munin
 }
 
 # create symlinks below /etc/munin/plugins/ for all plugins reporting "yes" via "autoconf"
@@ -48,6 +52,8 @@ case "$1" in
 	configure)
 		if [ -z "$2" ]; then
 			initperms
+		else
+			fix_owner
 		fi
 		init_plugins
 		;;
