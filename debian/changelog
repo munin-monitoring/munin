@@ -1,3 +1,9 @@
+munin (2.0.80-2) unstable; urgency=medium
+
+  * Fix upstream Makefile to avoid file overwrites between packages.
+
+ -- Holger Levsen <holger@debian.org>  Thu, 31 Dec 2026 21:07:34 +0100
+
 munin (2.0.80-1) unstable; urgency=medium
 
   * New upstream release fixing several security issues.

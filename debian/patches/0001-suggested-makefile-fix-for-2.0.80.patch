@@ -1,0 +1,54 @@
+From 6113a3bc123a40d54ab8f3fc52eb8fcda1a7a6ce Mon Sep 17 00:00:00 2001
+From: Holger Levsen <holger@layer-acht.org>
+Date: Thu, 31 Dec 2026 17:31:06 +0100
+Subject: [PATCH] suggested makefile fix for 2.0.80
+
+Signed-off-by: Holger Levsen <holger@layer-acht.org>
+---
+ Makefile | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index c81faf95..61650d32 100644
+--- a/Makefile
++++ b/Makefile
+@@ -56,7 +56,7 @@ CONFVAR_SUBSTITUTION_DEP_FILES = $(CONFVAR_SUBSTITUTION_FILES)
+ endif
+ 
+ 
+-.PHONY: install install-pre install-master-prime install-node-prime install-node-pre install-common-prime install-doc install-man \
++.PHONY: install install-master-pre install-pre install-master-prime install-node-prime install-node-pre install-common-prime install-doc install-man \
+ 	build build-common build-common-pre build-doc \
+ 	substitute-build-defaults-inline substitute-confvar-inline \
+ 	source_dist \
+@@ -113,6 +113,8 @@ install-pre: $(MAKEFILES)
+ 	$(CHOWN) root:root $(LOGDIR)
+ 	$(CHMOD) 0755 $(LOGDIR)
+ 	$(CHOWN) $(USER) $(STATEDIR) $(SPOOLDIR)
++
++install-master-pre: install-pre
+ 	# Pre-create master/CGI logs with their writing user's ownership.
+ 	$(call PRECREATE_LOG,munin-update.log,$(USER):$(GROUP),0640)
+ 	$(call PRECREATE_LOG,munin-graph.log,$(USER):$(GROUP),0640)
+@@ -124,9 +126,8 @@ install-pre: $(MAKEFILES)
+ 	# is needed too: munin-cgi-html logs via html_startup's logger_open.
+ 	$(call PRECREATE_LOG,munin-cgi-graph.log,$(CGIUSER):$(GROUP),0660)
+ 	$(call PRECREATE_LOG,munin-cgi-html.log,$(CGIUSER):$(GROUP),0660)
+-	$(call PRECREATE_LOG,munin-node.log,root:root,0640)
+ 
+-install-master-prime: $(INFILES_MASTER) install-pre install-master
++install-master-prime: $(INFILES_MASTER) install-pre install-master-pre install-master
+ 	mkdir -p $(CONFDIR)/templates
+ 	mkdir -p $(CONFDIR)/static
+ 	mkdir -p $(CONFDIR)/templates/partial
+@@ -227,6 +228,7 @@ install-async:
+ install-node-prime: install-node-pre install-node
+ 
+ install-node-pre: build/node/munin-node.conf install-pre
++	$(call PRECREATE_LOG,munin-node.log,root:root,0640)
+ 	test -f "$(CONFDIR)/munin-node.conf" || $(INSTALL) -m 0644 build/node/munin-node.conf $(CONFDIR)/
+ 
+ 
+-- 
+2.47.3
+
