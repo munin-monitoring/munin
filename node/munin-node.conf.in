@@ -4,7 +4,7 @@
 
 log_level 4
 log_file @@LOGDIR@@/munin-node.log
-pid_file @@STATEDIR@@/munin-node.pid
+pid_file @@LOGDIR@@/munin-node.pid
 
 background 1
 setsid 1

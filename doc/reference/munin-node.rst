@@ -61,7 +61,7 @@ FILES
 
 :ref:`/etc/munin/plugin-conf.d/* <pluginconfdir>`
 
-:ref:`/var/run/munin/munin-node.pid <rundir>`
+:ref:`/var/log/munin/munin-node.pid <logdir>`
 
 :ref:`/var/log/munin/munin-node.log <logdir>`
 
@@ -81,7 +81,7 @@ Example configuration
   host_name random.example.org
   log_level 4
   log_file /var/log/munin/munin-node.log
-  pid_file /var/run/munin/munin-node.pid
+  pid_file /var/log/munin/munin-node.pid
   background 1
   setsid 1
 

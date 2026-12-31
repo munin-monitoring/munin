@@ -704,9 +704,24 @@ sub generate_service_message {
                 "text",
                 $default_text{$c} || $default_text{"default"}));
         my $txt = message_expand($hash, $pretxt, "");
-        my $cmd = message_expand($hash, $precmd, "");
+        # Command mode: node-supplied values are collected in @contact_args
+        # and $cmd only receives "${N}" placeholders (see message_expand), so
+        # the shell never parses them as code.
+        my @contact_args = ();
+        my $cmd = message_expand($hash, $precmd, \@contact_args);
+        # Pipe identity: as before, when the values were baked into $cmd,
+        # the pipe is reused only while command AND expanded values are
+        # unchanged (e.g. a per-host subject still re-execs per host).
+        # Length-prefixing avoids collisions even if a value contains NUL.
+        my $cmd_signature = length($cmd) . ':' . $cmd;
+        for my $arg (@contact_args) {
+            $cmd_signature .= length($arg) . ':' . $arg;
+        }
         $txt =~ s/\\n/\n/g;
         $txt =~ s/\\t/\t/g;
+        # Node-supplied text ends up on the contact's stdin; older mailers
+        # interpret a leading '~' as an escape command (e.g. ~!shell).
+        $txt =~ s/(^|\n)~/$1_/g;
 
         if($cmd =~ /^\s*([|><]+)/) {
             WARN "[WARNING] Found \"$1\" at beginning of command.  This should no longer be necessary and will be removed from the command before execution";
@@ -723,7 +738,7 @@ sub generate_service_message {
             $pipe = undef;
             munin_set($contactobj, "pipe", undef);
         }
-        elsif ($curcmd and $curcmd ne $cmd) {
+        elsif ($curcmd and $curcmd ne $cmd_signature) {
             DEBUG "[DEBUG] Resetting pipe for $c because the command has changed";
             close($pipe) or WARN "[WARNING] Failed to close pipe for $c: $!";
             $pipe = undef;
@@ -740,7 +755,7 @@ sub generate_service_message {
 
                 close $r;
                 $pipe = $w;
-                munin_set($contactobj, "pipe_command", $cmd);
+                munin_set($contactobj, "pipe_command", $cmd_signature);
                 munin_set($contactobj, "pipe",         $pipe);
                 munin_set($contactobj, "num_messages", 0);
                 $curmess = 0;
@@ -753,7 +768,15 @@ sub generate_service_message {
                 # See https://github.com/munin-monitoring/munin/issues/382
                 # and https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=291168.
                 close(STDOUT);
-                exec($cmd) or WARN "[WARNING] Failed to exec for contact $c in pid $$";
+                if (@contact_args) {
+                    # $cmd holds "${N}" placeholders; the raw values are
+                    # passed as argv (sh -c script name args...) so
+                    # node-supplied data is never parsed as shell code.
+                    exec('/bin/sh', '-c', $cmd, 'munin-contact', @contact_args)
+                        or WARN "[WARNING] Failed to exec for contact $c in pid $$";
+                } else {
+                    exec($cmd) or WARN "[WARNING] Failed to exec for contact $c in pid $$";
+                }
                 exit;
             }
         }
@@ -774,12 +797,27 @@ sub generate_service_message {
 sub message_expand {
     my $hash = shift;
     my $text = shift;
+    # Optional array reference ("command mode"): every value taken from the
+    # config/datafile is collected there instead of being embedded, and a
+    # "${N}" placeholder is emitted.  The caller passes the collected values
+    # as argv to the shell, so node-supplied data is never parsed as shell
+    # code.  Braces are required for N >= 10 (POSIX sh reads "$10" as "$1"
+    # followed by "0").  Text messages (third argument empty) keep embedding
+    # values verbatim: they are written to the contact's stdin as data.
+    my $args = shift;
     my @res  = ();
 
 
     while (defined($text) && length($text)) {
         if ($text =~ /^([^\$]+|)(?:\$(\{.*)|)$/) {
             push @res, $1;
+            $text = $2;
+        }
+        elsif ($text =~ /^([^\$]*)\$(.*)$/) {
+            # A bare '$' that is not followed by '{'.  Emit it literally and
+            # continue after it; without this the loop below never advances
+            # and message_expand() spins forever.
+            push @res, $1, '$';
             $text = $2;
         }
 
@@ -790,7 +828,13 @@ sub message_expand {
         }
 
         if ($a[0] =~ /^\{var:(\S+)\}$/) {
-            $a[0] = munin_get($hash, $1, "");
+            my $val = munin_get($hash, $1, "");
+            if ($args) {
+                push @$args, $val;
+                $a[0] = '${' . scalar @$args . '}';
+            } else {
+                $a[0] = $val;
+            }
         }
         elsif ($a[0] =~ /^\{loop<([^>]+)>:\s*(\S+)\s(.+)\}$/) {
             my $d      = $1;
@@ -801,7 +845,7 @@ sub message_expand {
             if ($fields) {
                 foreach my $sub (split /\s+/, $fields) {
                     if (defined $hash->{$sub}) {
-                        push @res, message_expand($hash->{$sub}, $t);
+                        push @res, message_expand($hash->{$sub}, $t, $args);
                     }
                 }
             }
@@ -815,7 +859,7 @@ sub message_expand {
             if ($fields) {
                 foreach my $sub (split /\s+/, $fields) {
                     if (defined $hash->{$sub}) {
-                        push @res, message_expand($hash->{$sub}, $t);
+                        push @res, message_expand($hash->{$sub}, $t, $args);
                     }
                 }
             }
@@ -824,7 +868,10 @@ sub message_expand {
         elsif ($a[0] =~ /^\{strtrunc:\s*(\S+)\s(.+)\}$/) {
             my $f = "%." . $1 . "s";
             my $t = $2;
-            $a[0] = sprintf($f, message_expand($hash, $t));
+            # In command mode the expansion may be a "${N}" placeholder, which
+            # sprintf() leaves alone - truncation is a display nicety for the
+            # NSCA text and is intentionally skipped for the value itself.
+            $a[0] = sprintf($f, message_expand($hash, $t, $args));
         }
         elsif ($a[0] =~ /^\{if:\s*(\!)?(\S+)\s(.+)\}$/) {
             my $n     = $1;
@@ -836,7 +883,7 @@ sub message_expand {
             $check = (!$check) if $n;
 
             if ($check) {
-                $res .= message_expand($hash, $t);
+                $res .= message_expand($hash, $t, $args);
             }
             $a[0] = $res;
         }

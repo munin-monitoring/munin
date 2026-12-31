@@ -30,8 +30,11 @@ name like mysql_<GRAPH> to this script.
 
 If you need to run against multiple MySQL instances on the same host,
 create your symlinks with names like mysql<N>_<GRAPH> where N is any
-non-negative integer. You must also set the env.cachenamespace variable
-to a unique value for each group of symlinks.
+non-negative integer.
+
+(The legacy env.cachenamespace setting is no longer needed: the shared
+memory cache it named was removed for security reasons.  It is still
+accepted and ignored.)
 
 To get a list of symlinks that can be created, run:
 
@@ -50,17 +53,14 @@ Non-default example:
     env.mysqlconnection DBI:mysql:information_schema;host=127.0.0.1;port=3306
     env.mysqluser munin
     env.mysqlpassword geheim
-    env.cachenamespace munin_mysql_pri
   [mysql2_*]
     env.mysqlconnection DBI:mysql:information_schema;host=127.0.0.1;port=13306
     env.mysqluser munin
     env.mysqlpassword ryuWyawEv
-    env.cachenamespace munin_mysql_alt
   [mysql10_*]
     user munin
     env.mysqluser munin
     env.mysqlconnection DBI:mysql:information_schema;mysql_read_default_file=/etc/munin/.my-10.cnf
-    env.cachenamespace munin_mysql_10
     # here the [client] section of /etc/munin/.my-10.cnf is read. socket= can
     # be specified here.
 
@@ -92,14 +92,13 @@ For example:
 
 =over
 
-=item Cache::Cache
-
-The plugin uses shared memory to cache the statistics gathered from
-MySQL. This ensures minimal inpact on the MySQL server.
-
 =item DBD::mysql
 
 =back
+
+The plugin no longer uses a shared memory cache (Cache::SharedMemoryCache
+stored Storable data in a world-writable SysV segment, which root deserialized).
+The env.cachenamespace setting is kept for compatibility and ignored.
 
 =head1 INTERPRETATION
 
@@ -164,17 +163,13 @@ use utf8;
 
 use English qw( -no_match_vars );
 use File::Basename;
-use Storable qw(nfreeze thaw);
 
 use Munin::Plugin;
 
-my $has_cache;
 my $has_dbi;
 my $has_math_bigint;
 
 BEGIN {
-    eval { require Cache::SharedMemoryCache; };
-    $has_cache = $EVAL_ERROR ? 0 : 1;
     eval { require DBI; DBI->import(); };
     $has_dbi = $EVAL_ERROR ? 0 : 1;
     # Used to append "=> lib 'GMP'" here, but GMP caused segfault on some
@@ -193,25 +188,8 @@ my %config = (
     'dsn'        => $ENV{'mysqlconnection'} || 'DBI:mysql:information_schema',
     'user'       => $ENV{'mysqluser'}       || 'root',
     'password'   => $ENV{'mysqlpassword'}   || '',
-    'cache_namespace' => $ENV{'cachenamespace'} || 'munin_mysql',
 );
 
-
-#---------------------------------------------------------------------
-#  C A C H E
-#---------------------------------------------------------------------
-
-my %cache_options = (
-    'namespace'          => $config{cache_namespace},
-    'default_expires_in' => 60,
-);
-
-my $shared_memory_cache ;
-if ($has_cache)
-{
-  $shared_memory_cache = Cache::SharedMemoryCache->new(\%cache_options)
-    or die("Couldn't instantiate SharedMemoryCache");
-}
 
 #---------------------------------------------------------------------
 #  G R A P H   D E F I N I T I O N S
@@ -904,9 +882,6 @@ sub main {
     die "Unknown command: $command"
 	unless exists $command_map{$command};
 
-    die "Missing dependency Cache::Cache"
-	unless $has_cache || $command eq 'autoconf';
-
     die "Missing dependency DBI"
         unless $has_dbi || $command eq 'autoconf';
 
@@ -926,10 +901,6 @@ sub main {
 
 # http://munin-monitoring.org/wiki/ConcisePlugins#autoconf
 sub autoconf {
-    unless ($has_cache) {
-	print "no (Missing dependency Cache::Cache)\n";
-	return 0;
-    }
     unless ($has_dbi) {
 	print "no (Missing dependency DBI)\n";
 	return 0;
@@ -1095,13 +1066,6 @@ sub db_connect {
 
 
 sub update_data {
-    $data = $shared_memory_cache->get('data');
-    my $graphs_stored = $shared_memory_cache->get('graphs');
-    %graphs = %{thaw($graphs_stored)} if $graphs_stored;
-    return if $data;
-
-    #warn "Need to update cache";
-
     $data = {};
 
     my $dbh = db_connect();
@@ -1120,8 +1084,6 @@ sub update_data {
     update_master($dbh);
     update_slave($dbh);
 
-    $shared_memory_cache->set('data', $data);
-    $shared_memory_cache->set('graphs', nfreeze(\%graphs));
 }
 
 

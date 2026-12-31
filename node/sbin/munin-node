@@ -201,7 +201,7 @@ may enable debugging. [--nopidebug]
     @@CONFDIR@@/munin-node.conf
     @@CONFDIR@@/plugins/*
     @@CONFDIR@@/plugin-conf.d/*
-    @@STATEDIR@@/munin-node.pid
+    @@LOGDIR@@/munin-node.pid
     @@LOGDIR@@/munin-node.log
 
 =head1 VERSION

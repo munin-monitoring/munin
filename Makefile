@@ -92,13 +92,39 @@ tags:
 
 install: install-master-prime install-common-prime install-node-prime install-plugins-prime $(JAVA_INSTALL) install-man install-async-prime
 
+# Create a log file in the root-owned LOGDIR without following a symlink
+# left behind by an older, munin-owned LOGDIR on upgrade.
+define PRECREATE_LOG
+	if test -L "$(LOGDIR)/$(1)"; then \
+		rm -f -- "$(LOGDIR)/$(1)"; \
+	fi; \
+	touch "$(LOGDIR)/$(1)"; \
+	$(CHOWN) -h $(2) "$(LOGDIR)/$(1)"; \
+	$(CHMOD) -h $(3) "$(LOGDIR)/$(1)"
+endef
+
 install-pre: $(MAKEFILES)
 	@$(CHECKUSER)
 	mkdir -p $(LOGDIR)
 	mkdir -p $(STATEDIR)
 	mkdir -p $(SPOOLDIR)
 	mkdir -p $(CONFDIR)
-	$(CHOWN) $(USER) $(LOGDIR) $(STATEDIR) $(SPOOLDIR)
+	# Root-owned so root's munin-node cannot follow symlinks planted by munin.
+	$(CHOWN) root:root $(LOGDIR)
+	$(CHMOD) 0755 $(LOGDIR)
+	$(CHOWN) $(USER) $(STATEDIR) $(SPOOLDIR)
+	# Pre-create master/CGI logs with their writing user's ownership.
+	$(call PRECREATE_LOG,munin-update.log,$(USER):$(GROUP),0640)
+	$(call PRECREATE_LOG,munin-graph.log,$(USER):$(GROUP),0640)
+	$(call PRECREATE_LOG,munin-html.log,$(USER):$(GROUP),0640)
+	$(call PRECREATE_LOG,munin-limits.log,$(USER):$(GROUP),0640)
+	# CGI logs: the CGI processes run as CGIUSER, but may also run as
+	# $(USER) (e.g. spawn-fcgi -u munin, see doc/example/webserver), so
+	# make them group-writable and let both append.  munin-cgi-html.log
+	# is needed too: munin-cgi-html logs via html_startup's logger_open.
+	$(call PRECREATE_LOG,munin-cgi-graph.log,$(CGIUSER):$(GROUP),0660)
+	$(call PRECREATE_LOG,munin-cgi-html.log,$(CGIUSER):$(GROUP),0660)
+	$(call PRECREATE_LOG,munin-node.log,root:root,0640)
 
 install-master-prime: $(INFILES_MASTER) install-pre install-master
 	mkdir -p $(CONFDIR)/templates
@@ -264,6 +290,7 @@ build/%: %.in
 		-e 's|@@USER@@|$(USER)|g' \
 		-e 's|@@GROUP@@|$(GROUP)|g' \
 		-e 's|@@PLUGINUSER@@|$(PLUGINUSER)|g' \
+		-e 's|@@CGIUSER@@|$(CGIUSER)|g' \
 		-e 's|@@GOODSH@@|$(GOODSH)|g' \
 		-e 's|@@BASH@@|$(BASH)|g' \
 		-e 's|@@HASSETR@@|$(HASSETR)|g' \

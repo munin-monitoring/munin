@@ -22,6 +22,41 @@ If you install from a packaged (DEB, RPM, ...) version, please make
 sure you read the specific INSTALL file VERY carefully, as there might 
 be some particularities.
 
+Log directory ownership and munin-node.pid (2.0 security update)
+----------------------------------------------------------------
+
+A security fix stops the root-running munin-node from following
+symlinks planted by the unprivileged "munin" user (CWE-59).  When
+upgrading an existing installation, take note of:
+
+ * /var/log/munin is now owned by root (mode 755), and "make install"
+   pre-creates the log files inside it with their writers' ownership:
+   munin-node.log by root, the master's logs (munin-update.log, ...)
+   by "munin", and the CGI logs (munin-cgi-graph.log,
+   munin-cgi-html.log) by CGIUSER with mode 0660.  Log rotation must
+   preserve these owners.
+
+ * pid_file moved from /var/run/munin/munin-node.pid to
+   /var/log/munin/munin-node.pid.  An existing munin-node.conf that
+   still points at the old location makes munin-node REFUSE TO START
+   (fail closed) with an "Unsafe path: ..." error, because
+   /var/run/munin is owned by "munin".  Edit pid_file (and the
+   systemd PIDFile= line, if any) and remove the stale pid file.
+   Packaged installs are migrated by the postinst.
+
+ * munin-check now expects the log directory to be owned by root, so
+   "munin-check --fix-permissions" no longer chowns it back to
+   "munin".
+
+Contact command quoting (2.0 security update)
+---------------------------------------------
+
+munin-limits now passes values expanded from ${var:...} in a contact's
+"command" as shell positional parameters instead of embedding them in
+the shell script.  Double-quote the placeholders in contact commands
+(as in etc/munin.conf.sample); inside single quotes the shell will not
+expand them.
+
 From Munin 1.4
 -------------------------
 

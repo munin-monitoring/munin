@@ -24,6 +24,9 @@ The following environment variables are used by this plugin
    env.warning 5
    env.critical 30
 
+ Per-target field names replace characters other than letters, digits and
+ underscores in the URL with underscores.
+
  Do not enable the download of page requisites (env.requisites) for https
  sites since wget needs incredible long to perform this on big sites...
 
@@ -58,6 +61,7 @@ request_url() {
 }
 
 
+# Keep the existing naming scheme for cookie files, not Munin field names.
 escapeUri() {
     echo "$1" | sed 's/[:/.-]/_/g'
 }
@@ -112,9 +116,10 @@ if [ "$1" = "config" ]; then
     do
         uri_short=$(echo "$uri" | cut -c 1-30)
         if [ "$uri_short" != "$uri" ]; then uri_short="${uri_short}..."; fi
-        echo "$(escapeUri "$uri").label $uri_short"
-        echo "$(escapeUri "$uri").info page load time"
-        print_thresholds "$(escapeUri "$uri")"
+        fieldname=$(clean_fieldname "$uri")
+        echo "$fieldname.label $uri_short"
+        echo "$fieldname.info page load time"
+        print_thresholds "$fieldname"
     done
     exit 0
 fi
@@ -126,5 +131,5 @@ do
     request_url_with_args_from_env "$uri"
     loadtime=$(echo "$start" "$(date +%s.%N)" | awk '{ print($2 - $1); }')
 
-    echo "$(escapeUri "$uri").value $loadtime"
+    echo "$(clean_fieldname "$uri").value $loadtime"
 done

@@ -4,8 +4,8 @@ FINDBIN=$(cd -- "$(dirname "$0")" && pwd)
 . "$FINDBIN/common.sh"
 
 
-if [ -f "$DESTDIR/var/run/munin/munin-node.pid" ]; then
-    xargs kill <"$DESTDIR/var/run/munin/munin-node.pid"
+if [ -f "$DESTDIR/opt/munin/log/munin/munin-node.pid" ]; then
+    xargs kill <"$DESTDIR/opt/munin/log/munin/munin-node.pid"
 else 
     echo "Pid file not found. Not stopping"
 fi
