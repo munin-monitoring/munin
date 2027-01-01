@@ -1,3 +1,13 @@
+munin (2.0.81-1) unstable; urgency=medium
+
+  [ Holger Levsen ]
+  * New upstream version only including the changes from 2.0.80-2.
+  * Fix init script for >2.0.80, thanks to gregor herrmann. Closes: #1159917.
+  * Update PIDFile location in munin-node.service file.
+  * d/copyright: update my copyright years.
+
+ -- Holger Levsen <holger@debian.org>  Fri, 01 Jan 2027 18:09:02 +0100
+
 munin (2.0.80-2) unstable; urgency=medium
 
   * Fix upstream Makefile to avoid file overwrites between packages.
