@@ -1,5 +1,11 @@
 -*- text -*-
 
+munin-2.0.81, 2027-01-01
+
+Holger Levsen (1):
+      Makefile fix for 2.0.80
+
+
 munin-2.0.80, 2026-12-31
 
 Kenyon Ralph (1):
