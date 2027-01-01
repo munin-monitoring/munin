@@ -9,7 +9,7 @@ Type=notify
 Restart=always
 ExecStartPre=/usr/bin/install -o munin -g munin -d /run/munin
 ExecStart=/usr/sbin/munin-node --foreground $DAEMON_ARGS
-PIDFile=/run/munin/munin-node.pid
+PIDFile=/var/log/munin/munin-node.pid
 # Plugins like "smart_" require access to devices
 PrivateDevices=false
 PrivateTmp=true
